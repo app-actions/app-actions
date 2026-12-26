@@ -7,10 +7,11 @@ use std::time::{Duration, SystemTime};
 use std::{fs, io};
 
 use app_actions::locale::Locale;
-use app_actions::manifest::Manifest;
+use app_actions::manifest::{Action, Manifest};
 use app_actions::{Error, PROVIDER_INTERFACE, Provider1Proxy, provider_path};
 use zbus::Connection;
-use zbus::names::WellKnownName;
+use zbus::fdo::DBusProxy;
+use zbus::names::{BusName, OwnedUniqueName, WellKnownName};
 
 const MANIFEST_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -19,7 +20,20 @@ pub(crate) struct App {
     pub(crate) id: String,
     pub(crate) name: String,
     pub(crate) icon: Option<String>,
-    changed: SystemTime,
+    version: Version,
+}
+
+/// Where the desktop entry really is and when it changed. Some systems give every file
+/// the same date, but a new folder for each version, behind a link.
+type Version = (PathBuf, SystemTime);
+
+/// A manifest that came over D-Bus.
+#[derive(Debug)]
+struct Asked {
+    version: Version,
+    /// The process that gave it.
+    owner: OwnedUniqueName,
+    manifest: Arc<Manifest>,
 }
 
 #[derive(Debug)]
@@ -27,8 +41,7 @@ pub(crate) struct Registry {
     pub(crate) locale: Locale,
     data_dirs: Vec<PathBuf>,
     allowed_file: PathBuf,
-    /// Manifests that came over D-Bus, with the time their desktop entry had then.
-    asked: Mutex<HashMap<String, (SystemTime, Arc<Manifest>)>>,
+    asked: Mutex<HashMap<String, Asked>>,
 }
 
 impl Registry {
@@ -125,30 +138,75 @@ impl Registry {
         if let Some(manifest) = self.installed_manifest(app) {
             return manifest;
         }
-        if let Some((changed, manifest)) = self.asked().get(&app.id)
-            && *changed == app.changed
+        if let Some(asked) = self.asked().get(&app.id)
+            && asked.version == app.version
         {
-            return Ok(Arc::clone(manifest));
+            return Ok(Arc::clone(&asked.manifest));
         }
-        let provider = Provider1Proxy::builder(connection)
-            .destination(app.id.as_str())
-            .path(provider_path(&app.id))
-            .build()
-            .await?;
-        let text = tokio::time::timeout(MANIFEST_TIMEOUT, provider.get_manifest())
+        let asking = async {
+            let owner = app.start(connection).await?;
+            self.ask(connection, app, owner).await
+        };
+        tokio::time::timeout(MANIFEST_TIMEOUT, asking)
             .await
-            .map_err(|_| Error::Failed(format!("{} did not list its actions", app.name)))??;
+            .map_err(|_| app.lists_nothing())?
+    }
+
+    async fn ask(
+        &self,
+        connection: &Connection,
+        app: &App,
+        owner: OwnedUniqueName,
+    ) -> Result<Arc<Manifest>, Error> {
+        let text = app
+            .provider(connection, &owner)
+            .await?
+            .get_manifest()
+            .await?;
         let manifest = parsed(app, &text)?;
-        self.asked()
-            .insert(app.id.clone(), (app.changed, Arc::clone(&manifest)));
+        let asked = Asked {
+            version: app.version.clone(),
+            owner,
+            manifest: Arc::clone(&manifest),
+        };
+        self.asked().insert(app.id.clone(), asked);
         Ok(manifest)
+    }
+
+    /// Refuses when the process that will run `action` declares it in another way than the
+    /// one that listed it, as after an update.
+    pub(crate) async fn check_unchanged(
+        &self,
+        connection: &Connection,
+        app: &App,
+        owner: &OwnedUniqueName,
+        action: &Action,
+    ) -> Result<(), Error> {
+        let same_process = |asked: &Asked| asked.owner == *owner;
+        if self.installed_manifest(app).is_some()
+            || self.asked().get(&app.id).is_some_and(same_process)
+        {
+            return Ok(());
+        }
+        let asking = self.ask(connection, app, owner.clone());
+        let manifest = tokio::time::timeout(MANIFEST_TIMEOUT, asking)
+            .await
+            .map_err(|_| app.lists_nothing())??;
+        if manifest.action(&action.id) == Some(action) {
+            Ok(())
+        } else {
+            Err(Error::Failed(format!(
+                "{} changed the action “{}” since it was listed; describe it again before running it",
+                app.name, action.id
+            )))
+        }
     }
 
     pub(crate) fn forget_asked(&self) {
         self.asked().clear();
     }
 
-    fn asked(&self) -> std::sync::MutexGuard<'_, HashMap<String, (SystemTime, Arc<Manifest>)>> {
+    fn asked(&self) -> std::sync::MutexGuard<'_, HashMap<String, Asked>> {
         self.asked.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -160,8 +218,37 @@ fn parsed(app: &App, text: &str) -> Result<Arc<Manifest>, Error> {
 }
 
 impl App {
+    /// Starts the app if it is not running. The unique name keeps later calls with the
+    /// same process.
+    pub(crate) async fn start(&self, connection: &Connection) -> Result<OwnedUniqueName, Error> {
+        let bus = DBusProxy::new(connection).await?;
+        let name = WellKnownName::try_from(self.id.clone())?;
+        bus.start_service_by_name(name.clone(), 0)
+            .await
+            .map_err(|error| Error::Failed(format!("{} did not start: {error}", self.name)))?;
+        let owner = bus.get_name_owner(BusName::from(name)).await;
+        Ok(owner.map_err(zbus::Error::from)?)
+    }
+
+    pub(crate) async fn provider(
+        &self,
+        connection: &Connection,
+        owner: &OwnedUniqueName,
+    ) -> zbus::Result<Provider1Proxy<'static>> {
+        Provider1Proxy::builder(connection)
+            .destination(owner.clone())
+            .path(provider_path(&self.id))
+            .build()
+            .await
+    }
+
+    fn lists_nothing(&self) -> Error {
+        Error::Failed(format!("{} did not list its actions", self.name))
+    }
+
     fn read(id: &str, path: &Path, locale: &Locale) -> Option<Self> {
         let changed = fs::metadata(path).and_then(|data| data.modified()).ok()?;
+        let version = (fs::canonicalize(path).ok()?, changed);
         let text = fs::read_to_string(path).ok()?;
         let keys = group(&text, "[Desktop Entry]");
         let offers_actions = keys
@@ -176,7 +263,7 @@ impl App {
             id: id.to_owned(),
             name: name.unwrap_or(id).to_owned(),
             icon: keys.get("Icon").map(|&icon| icon.to_owned()),
-            changed,
+            version,
         })
     }
 }

@@ -30,7 +30,7 @@ pub struct Manifest {
     pub actions: Vec<Action>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Action {
     pub id: String,
     pub title: String,

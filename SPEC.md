@@ -53,7 +53,10 @@ one found wins. The broker reads it without starting the app.
 
 When there is no file, the broker calls `GetManifest` once the person has allowed
 the app, and MAY keep the answer until the desktop entry changes or
-`ManifestChanged` is emitted. Two kinds of provider need this:
+`ManifestChanged` is emitted. An update can also change the actions without either:
+before it runs an action known from such an answer, the broker MUST check that the
+process that will run it declares it in the same way, and refuse with `Error.Failed`
+otherwise. Asking each new process once is enough. Two kinds of provider need this:
 
 - apps whose actions depend on their state;
 - Flatpak apps, since Flatpak exports a fixed list of folders and this is not
@@ -251,6 +254,11 @@ language model, does not have to load every schema of every app.
   descriptions.
 - **A descriptor fixes which file is passed, not its content**, which may change
   after the person allows it.
+- **Open for reading does not mean protected from writing.** On Linux a process can
+  open a descriptor again through `/proc/self/fd`, for writing too when the
+  permissions of the file let its user do so. This works from inside a Flatpak
+  sandbox. To allow a file is to trust the app with it. A client or a broker that
+  wants more can pass a copy, such as a sealed `memfd`.
 - **A returned file is as trustworthy as its app.** Its name, media type and content
   are what the app says. The broker does not look inside.
 - **Client names are not verified.** The broker SHOULD also show what it can learn

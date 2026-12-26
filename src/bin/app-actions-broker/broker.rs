@@ -11,14 +11,12 @@ use app_actions::locale::Locale;
 use app_actions::manifest::{Action, Effect};
 use app_actions::{
     Description, Error, InvokeOptions, Match, Outcome, PassedFile, Provider1Proxy, SearchOptions,
-    parse_arguments, process_outside_sandbox, provider_path,
+    parse_arguments, process_outside_sandbox,
 };
 use rustix::fs::{FileType, OFlags};
 use serde_json::Value;
 use tokio::task::JoinSet;
-use zbus::fdo::DBusProxy;
 use zbus::message::Header;
-use zbus::names::{BusName, WellKnownName};
 use zbus::object_server::SignalEmitter;
 use zbus::{Connection, interface};
 
@@ -250,22 +248,12 @@ impl Broker {
             self.confirm(connection, caller, request, &app, action)
                 .await?;
         }
-        let bus = DBusProxy::new(connection).await?;
-        let name = WellKnownName::try_from(app.id.clone())?;
-        bus.start_service_by_name(name.clone(), 0)
-            .await
-            .map_err(|error| Error::Failed(format!("{} did not start: {error}", app.name)))?;
-        let owner = bus
-            .get_name_owner(BusName::from(name))
-            .await
-            .map_err(zbus::Error::from)?;
+        let owner = app.start(connection).await?;
+        self.registry
+            .check_unchanged(connection, &app, &owner, action)
+            .await?;
         started.runs_in(owner.clone());
-        // The unique name keeps the call and its progress with the same process.
-        Ok(Provider1Proxy::builder(connection)
-            .destination(owner)
-            .path(provider_path(&app.id))
-            .build()
-            .await?)
+        Ok(app.provider(connection, &owner).await?)
     }
 }
 

@@ -16,7 +16,7 @@ pub const BROKER_NAME: &str = "io.github.app_actions.Broker";
 pub const BROKER_PATH: &str = "/io/github/app_actions/Broker";
 pub const PROVIDER_INTERFACE: &str = "io.github.app_actions.Provider1";
 
-/// Name, media type and read-only descriptor.
+/// Name, media type and descriptor open for reading.
 pub type PassedFile = (String, String, OwnedFd);
 
 #[derive(Debug, DBusError)]
@@ -160,6 +160,9 @@ pub async fn require_broker(connection: &Connection, header: &Header<'_>) -> Res
         .await;
     match (owner, header.sender()) {
         (Ok(owner), Some(sender)) if owner.as_str() == sender.as_str() => Ok(()),
+        (Err(zbus::fdo::Error::NameHasNoOwner(_)), _) => Err(Error::Denied(format!(
+            "this app sees no owner of {BROKER_NAME}; in Flatpak it needs --talk-name={BROKER_NAME}"
+        ))),
         _ => Err(Error::Denied(
             "only the App Actions broker may call this app".to_owned(),
         )),
