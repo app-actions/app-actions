@@ -73,7 +73,9 @@ client needs it. The Nix package installs that file.
 
 An AI agent starts `app-actions-mcp`, with no arguments, as an MCP server on stdin
 and stdout. It gets three tools whatever the number of apps: `search_actions`,
-`describe_action` and `run_action`.
+`describe_action` and `run_action`. Files that an action returns go to
+`~/.cache/app-actions/files/`, and the agent gets their paths. The bridge removes those
+older than a week when it starts.
 
 ### In KRunner
 
@@ -89,6 +91,10 @@ Type words of an action's title, such as `check notes`, and press Enter. When an
 requires one text or number, write it after the title: `search notes bread`. The words of
 the title may be shortened: `sea not bread`. The result, or the reason it failed, arrives
 as a notification.
+
+Files that an action returns are saved in your downloads folder, never over another
+file. The notification says where and has a button to open them, through the desktop's
+portals.
 
 KRunner has a single line to write in, so an action that requires a file or more than one
 argument does not appear.
@@ -114,7 +120,6 @@ a notes app, with its code in [`notes.rs`](examples/notes.rs).
 - It recognizes the sandbox of Flatpak, not that of Snap.
 - It does not watch for installed or removed apps: `ActionsChanged` follows only
   `ManifestChanged`. Each search does read the files again.
-- Neither the MCP bridge nor the KRunner runner hands over the files an action returns.
 - The KRunner runner shows no progress and cannot cancel an action.
 
 ## Before v1

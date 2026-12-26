@@ -2,22 +2,29 @@
 
 use std::collections::HashMap;
 use std::error::Error as StdError;
+use std::fs::File;
+use std::os::fd::OwnedFd;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use app_actions::{
-    Broker1Proxy, Error, InvokeOptions, Match, Outcome, SearchOptions, broker_is_missing,
+    Broker1Proxy, Error, InvokeOptions, Match, PassedFile, SearchOptions, broker_is_missing, files,
     process_outside_sandbox,
 };
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use zbus::message::Header;
+use zbus::names::MemberName;
+use zbus::proxy::SignalStream;
 use zbus::{Connection, MessageStream, SerializeDict, Type, interface};
 
 const NAME: &str = "io.github.app_actions.KRunner";
 const PATH: &str = "/io/github/app_actions/KRunner";
 const MOST_ROWS: usize = 10;
+/// The key of the only button a notification has.
+const OPEN: &str = "open";
 /// `KRunner::QueryMatch::CategoryRelevance::Moderate`.
 const MODERATE: i32 = 50;
 
@@ -61,6 +68,32 @@ trait Notifications {
         hints: HashMap<&str, zbus::zvariant::Variant<'_>>,
         expire_timeout: i32,
     ) -> zbus::Result<u32>;
+}
+
+#[derive(Debug, SerializeDict, Type)]
+#[zbus(signature = "a{sv}")]
+struct OpenOptions {
+    activation_token: Option<String>,
+}
+
+#[zbus::proxy(
+    interface = "org.freedesktop.portal.OpenURI",
+    default_service = "org.freedesktop.portal.Desktop",
+    default_path = "/org/freedesktop/portal/desktop"
+)]
+trait Opener {
+    fn open_file(
+        &self,
+        parent_window: &str,
+        file: zbus::OwnedFd,
+        options: OpenOptions,
+    ) -> zbus::Result<zbus::OwnedObjectPath>;
+    fn open_directory(
+        &self,
+        parent_window: &str,
+        file: zbus::OwnedFd,
+        options: OpenOptions,
+    ) -> zbus::Result<zbus::OwnedObjectPath>;
 }
 
 struct Runner {
@@ -162,21 +195,19 @@ impl Runner {
                 options,
             )
             .await;
+        let (told, saved) = match outcome {
+            Ok(mut outcome) => {
+                let returned = outcome.files.take().unwrap_or_default();
+                let (note, saved) = kept(returned).await;
+                let text = outcome.text.or(outcome.data);
+                let lines: Vec<String> = text.into_iter().chain(note).collect();
+                ((!lines.is_empty()).then(|| lines.join("\n")), saved)
+            }
+            Err(error) => (Some(reason(error)), Vec::new()),
+        };
         // KRunner does not read the answer of Run, so a notification carries it.
-        if let Some(body) = told(outcome)
-            && let Err(error) = self
-                .notifications
-                .notify(
-                    "App Actions",
-                    0,
-                    &choice.icon,
-                    &choice.title,
-                    &body,
-                    &[],
-                    HashMap::new(),
-                    -1,
-                )
-                .await
+        if let Some(told) = told
+            && let Err(error) = self.notify(&choice, &escaped(&told), saved).await
         {
             eprintln!("the result of “{}” was not shown: {error}", choice.title);
         }
@@ -189,11 +220,135 @@ impl Runner {
 }
 
 impl Runner {
+    async fn notify(&self, choice: &Choice, body: &str, saved: Vec<PathBuf>) -> zbus::Result<()> {
+        // Subscribed before the notification, so that no click is lost.
+        let signals = if saved.is_empty() {
+            None
+        } else {
+            Some(self.notifications.inner().receive_all_signals().await?)
+        };
+        let buttons: &[&str] = match saved.len() {
+            0 => &[],
+            1 => &[OPEN, "Open"],
+            _ => &[OPEN, "Show in folder"],
+        };
+        let id = self
+            .notifications
+            .notify(
+                "App Actions",
+                0,
+                &choice.icon,
+                &choice.title,
+                body,
+                buttons,
+                HashMap::new(),
+                -1,
+            )
+            .await?;
+        if let Some(signals) = signals {
+            let connection = self.notifications.inner().connection().clone();
+            tokio::spawn(async move {
+                if let Some(token) = clicked(signals, id).await
+                    && let Err(error) = open(&connection, &saved, token).await
+                {
+                    eprintln!("the file was not opened: {error}");
+                }
+            });
+        }
+        Ok(())
+    }
+
     fn token(&self) -> std::sync::MutexGuard<'_, Option<String>> {
         self.activation_token
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// Saves the files of a result and says where.
+async fn kept(returned: Vec<PassedFile>) -> (Option<String>, Vec<PathBuf>) {
+    if returned.is_empty() {
+        return (None, Vec::new());
+    }
+    let Some(folder) = files::downloads() else {
+        let note = "The files were not saved: there is no home folder.";
+        return (Some(note.to_owned()), Vec::new());
+    };
+    match files::save(returned, folder.clone()).await {
+        Ok(saved) => {
+            let names: Vec<_> = saved
+                .iter()
+                .filter_map(|path| path.file_name())
+                .map(|name| name.to_string_lossy())
+                .collect();
+            let note = format!("Saved in {}: {}", folder.display(), names.join(", "));
+            (Some(note), saved)
+        }
+        Err(error) => {
+            let note = format!("The action ended, but its files were not saved: {error}");
+            (Some(note), Vec::new())
+        }
+    }
+}
+
+/// Waits for the button of a notification; `None` when it closes without a click.
+///
+/// Inside is the activation token, which arrives before the click on Wayland.
+async fn clicked(mut signals: SignalStream<'_>, id: u32) -> Option<Option<String>> {
+    let mut token = None;
+    while let Some(signal) = signals.next().await {
+        let header = signal.header();
+        let body = signal.body();
+        match header.member().map(MemberName::as_str) {
+            Some("ActivationToken") => {
+                if let Ok((about, given)) = body.deserialize::<(u32, String)>()
+                    && about == id
+                {
+                    token = Some(given);
+                }
+            }
+            Some("ActionInvoked") => {
+                if let Ok((about, button)) = body.deserialize::<(u32, &str)>()
+                    && about == id
+                    && button == OPEN
+                {
+                    return Some(token);
+                }
+            }
+            Some("NotificationClosed") => {
+                if let Ok((about, _reason)) = body.deserialize::<(u32, u32)>()
+                    && about == id
+                {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Opens a single file with the person's app for it, or the folder of several.
+async fn open(
+    connection: &Connection,
+    saved: &[PathBuf],
+    activation_token: Option<String>,
+) -> Result<(), Box<dyn StdError + Send + Sync>> {
+    let descriptor = |path: &Path| File::open(path).map(|file| OwnedFd::from(file).into());
+    let opener = OpenerProxy::new(connection).await?;
+    let options = OpenOptions { activation_token };
+    match saved {
+        [] => {}
+        [file] => {
+            opener.open_file("", descriptor(file)?, options).await?;
+        }
+        [first, ..] => {
+            opener
+                .open_directory("", descriptor(first)?, options)
+                .await?;
+        }
+    }
+    Ok(())
 }
 
 /// Whether every word typed starts a word of the app's name or of the title.
@@ -261,27 +416,25 @@ fn value_of(typed: &str, schema: &Value) -> Option<Value> {
     allowed.then_some(value)
 }
 
-/// The body of the notification, where `<` and `&` would be markup.
-fn told(outcome: Result<Outcome, Error>) -> Option<String> {
-    let text = match outcome {
-        Ok(outcome) => outcome.text.or(outcome.data)?,
-        Err(error) if broker_is_missing(&error) => {
+fn reason(error: Error) -> String {
+    match error {
+        error @ Error::ZBus(_) if broker_is_missing(&error) => {
             "The App Actions broker is not running. Start app-actions-broker.".to_owned()
         }
-        Err(
-            Error::NotFound(text)
-            | Error::InvalidArguments(text)
-            | Error::Denied(text)
-            | Error::Cancelled(text)
-            | Error::Failed(text),
-        ) => text,
-        Err(error @ Error::ZBus(_)) => error.to_string(),
-    };
-    Some(
-        text.replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;"),
-    )
+        Error::NotFound(text)
+        | Error::InvalidArguments(text)
+        | Error::Denied(text)
+        | Error::Cancelled(text)
+        | Error::Failed(text) => text,
+        error @ Error::ZBus(_) => error.to_string(),
+    }
+}
+
+/// For the body of a notification, where `<` and `&` would be markup.
+fn escaped(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 #[cfg(test)]
@@ -367,11 +520,7 @@ mod tests {
 
     #[test]
     fn a_result_cannot_carry_markup() {
-        let outcome = Outcome {
-            text: Some("<a href=\"x\">R&D</a>".to_owned()),
-            ..Outcome::default()
-        };
-        let body = told(Ok(outcome)).unwrap();
+        let body = escaped("<a href=\"x\">R&D</a>");
         assert_eq!(body, "&lt;a href=\"x\"&gt;R&amp;D&lt;/a&gt;");
     }
 }

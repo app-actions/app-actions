@@ -124,7 +124,8 @@ descriptor. Names are unique in a call.
 - A client MUST NOT pass a path in place of a file, and a provider MUST NOT open
   a path found in such an argument.
 - The broker MUST refuse with `Error.InvalidArguments` a file argument with no
-  entry, an entry no argument names, and a descriptor open for writing.
+  entry, an entry no argument names, and a descriptor that is open for writing or
+  is not a regular file open for reading.
 - A bridge that takes paths, as one for MCP does, MUST open them with no more
   access than its client has. When the client is in a sandbox and the bridge is
   not, the bridge MUST accept only folders the person has chosen.
@@ -138,6 +139,29 @@ descriptor. Names are unique in a call.
 | `files` | `a(ssh)` | Name, media type and read-only file descriptor |
 
 All keys are optional. Large content SHOULD go in `files`, not in `text`.
+
+### Files an action returns
+
+A provider passes a descriptor, not a path, so that it also works from a sandbox and
+gives access to that file only. One that creates the file to return it has to open
+it again for reading, since the descriptor it wrote with is refused. It may delete
+the file as soon as it has that descriptor.
+
+- The broker MUST answer `Error.Failed`, and pass on no part of the result, when a
+  descriptor is open for writing or is not a regular file open for reading: a pipe
+  could keep the client waiting for ever. The message SHOULD say that the action
+  ended, since what it changed stays changed.
+- The name is a suggestion of the app, and may repeat. A client that saves the file
+  MUST NOT use it as a path, MUST NOT replace a file that exists or follow a link in
+  its place, and SHOULD drop what hides the file or misleads the person, such as a
+  leading dot or characters that change the direction of the text.
+- A client that saves a file MUST NOT make it executable, MUST limit how much it
+  copies, SHOULD read from the start whatever the position of the descriptor, and
+  MUST tell the person or the program it serves where the file is.
+- A client MUST NOT open a returned file by itself. It MAY offer to.
+- A client that cannot save or show a file MUST say so, and that the action ended.
+- A bridge to a language model SHOULD save files where its client can read them, apart
+  from the person's own, and remove them after some time.
 
 ### Errors
 
@@ -227,6 +251,8 @@ language model, does not have to load every schema of every app.
   descriptions.
 - **A descriptor fixes which file is passed, not its content**, which may change
   after the person allows it.
+- **A returned file is as trustworthy as its app.** Its name, media type and content
+  are what the app says. The broker does not look inside.
 - **Client names are not verified.** The broker SHOULD also show what it can learn
   from the bus about the calling process.
 - **Prompt injection.** Titles, descriptions and results may hold text written to

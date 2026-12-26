@@ -3,12 +3,12 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use app_actions::{
     Broker1Proxy, Error, InvokeOptions, Outcome, PassedFile, Provider1Proxy, SearchOptions,
@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use zbus::names::MemberName;
 use zbus::zvariant::OwnedVariant;
-use zbus::{Connection, MessageStream, OwnedObjectPath};
+use zbus::{Connection, MessageStream, ObjectPath, OwnedObjectPath};
 
 const NOTES: &str = "org.example.Notes";
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -113,7 +113,8 @@ impl Session {
             ),
         )
         .unwrap();
-        let mut bus = Command::new("dbus-daemon")
+        // The programs the bus starts get its environment.
+        let mut bus = Self::command(dir.path(), "", "dbus-daemon")
             .arg(format!("--config-file={}", config.display()))
             .args(["--nofork", "--print-address"])
             .stdout(Stdio::piped())
@@ -153,6 +154,8 @@ impl Session {
             .env("XDG_DATA_HOME", dir.join("data"))
             .env("XDG_DATA_DIRS", dir.join("none"))
             .env("XDG_CONFIG_HOME", dir.join("config"))
+            .env("HOME", dir)
+            .env("XDG_CACHE_HOME", dir.join("cache"))
             .env("XDG_CONFIG_DIRS", dir.join("none"));
         command
     }
@@ -246,7 +249,7 @@ async fn an_app_is_off_until_the_person_allows_it() {
         assert_eq!(outcome.is_ok(), allowed, "{outcome:?}");
     }
     let found = client.search("", SearchOptions::default()).await.unwrap();
-    assert_eq!(found.len(), 4);
+    assert_eq!(found.len(), 5);
     let found = client
         .search(
             "delete a note",
@@ -287,7 +290,7 @@ async fn an_app_without_an_installed_manifest_is_asked_for_it() {
     session.set_allowed("allow");
     let client = session.client().await;
     let found = client.search("notes", SearchOptions::default()).await;
-    assert_eq!(found.unwrap().len(), 4);
+    assert_eq!(found.unwrap().len(), 5);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -483,6 +486,11 @@ impl Drop for Agent {
 fn an_agent_finds_runs_and_cancels_actions_over_mcp() {
     let mut session = Session::start(true);
     session.set_allowed("allow");
+    let received = session.dir.path().join("cache/app-actions/files");
+    fs::create_dir_all(&received).unwrap();
+    let old = File::create(received.join("old.txt")).unwrap();
+    old.set_modified(SystemTime::now() - Duration::from_secs(8 * 24 * 60 * 60))
+        .unwrap();
     let mut agent = Agent::start(&session);
     agent.send(
         &json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
@@ -509,6 +517,22 @@ fn an_agent_finds_runs_and_cancels_actions_over_mcp() {
     assert!(question.contains("“agent”"), "{question}");
     let imported = agent.next();
     assert_eq!(imported["result"]["isError"], false, "{imported}");
+
+    agent.call(
+        5,
+        "run_action",
+        &json!({"app": NOTES, "action": "export-notes"}),
+    );
+    let exported = agent.next();
+    let saved = received.join("notes.txt");
+    let told = exported["result"]["content"].to_string();
+    assert!(told.contains(saved.to_str().unwrap()), "{exported}");
+    assert!(
+        fs::read_to_string(&saved)
+            .unwrap()
+            .contains("Milk and eggs")
+    );
+    assert!(!received.join("old.txt").exists());
 
     let slow = json!({"app": NOTES, "action": "check-notes"});
     agent.call(4, "run_action", &slow);
@@ -571,6 +595,38 @@ async fn show_notifications(connection: Connection, shown: mpsc::Sender<(String,
             let notification: Notify = call.body().deserialize().unwrap();
             connection.reply(&header, &1_u32).await.unwrap();
             shown.send((notification.3, notification.4)).unwrap();
+            // Clicks every button, after a click on the notification of someone else.
+            if let [key, _label] = notification.5.as_slice() {
+                let emit = |member, id: u32, text: String| {
+                    let connection = &connection;
+                    async move {
+                        let path = "/org/freedesktop/Notifications";
+                        let interface = "org.freedesktop.Notifications";
+                        connection
+                            .emit_signal(None::<&str>, path, interface, member, &(id, text))
+                            .await
+                            .unwrap();
+                    }
+                };
+                emit("ActivationToken", 2, "other".to_owned()).await;
+                emit("ActionInvoked", 2, key.clone()).await;
+                emit("ActivationToken", 1, "click".to_owned()).await;
+                emit("ActionInvoked", 1, key.clone()).await;
+            }
+        } else if let Some(member @ ("OpenFile" | "OpenDirectory")) =
+            header.member().map(MemberName::as_str)
+        {
+            let body = call.body();
+            let (_, file, options): (String, zbus::OwnedFd, HashMap<String, OwnedVariant>) =
+                body.deserialize().unwrap();
+            let token: &str = (&*options["activation_token"]).try_into().unwrap();
+            let path = fs::read_link(format!("/proc/self/fd/{}", file.as_fd().as_raw_fd()));
+            let path = path.unwrap().display().to_string();
+            connection
+                .reply(&header, &ObjectPath::from_static_str("/request").unwrap())
+                .await
+                .unwrap();
+            shown.send((format!("{member} {token}"), path)).unwrap();
         }
     }
 }
@@ -600,6 +656,10 @@ async fn krunner_offers_and_runs_actions_and_a_notification_tells_the_result() {
         .request_name("org.freedesktop.Notifications")
         .await
         .unwrap();
+    desktop
+        .request_name("org.freedesktop.portal.Desktop")
+        .await
+        .unwrap();
     tokio::spawn(show_notifications(desktop, sender));
     let runner = RunnerProxy::new(&connection).await.unwrap();
 
@@ -622,6 +682,26 @@ async fn krunner_offers_and_runs_actions_and_a_notification_tells_the_result() {
     let (summary, body) = notified.recv_timeout(PATIENCE).unwrap();
     assert_eq!(summary, "Search Notes: bread");
     assert!(body.contains("Buy bread"), "{body}");
+
+    let config = session.dir.path().join("config");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("user-dirs.dirs"),
+        "XDG_DOWNLOAD_DIR=\"$HOME/Descargas\"\n",
+    )
+    .unwrap();
+    let rows = runner.rows("export").await.unwrap();
+    for name in ["notes.txt", "notes (1).txt"] {
+        runner.run(&rows[0].0, "").await.unwrap();
+        let (_, body) = notified.recv_timeout(PATIENCE).unwrap();
+        assert!(body.starts_with("Exported\nSaved in "), "{body}");
+        assert!(body.ends_with(&format!("/Descargas: {name}")), "{body}");
+        let (opened, path) = notified.recv_timeout(PATIENCE).unwrap();
+        assert_eq!(opened, "OpenFile click");
+        let saved = session.dir.path().join("Descargas").join(name);
+        assert_eq!(Path::new(&path), saved);
+        assert_eq!(fs::read_to_string(saved).unwrap(), "Buy bread\nCall Ana\n");
+    }
 
     let rows = runner.rows("delete note 0").await.unwrap();
     let (caller, id) = (runner.clone(), rows[0].0.clone());
@@ -675,6 +755,52 @@ async fn next_call(messages: &mut MessageStream, member: &str) -> zbus::Message 
         }
     };
     tokio::time::timeout(PATIENCE, wanted).await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_returned_file_that_is_writable_or_not_regular_never_reaches_the_client() {
+    let session = Session::start(true);
+    session.set_allowed("allow");
+    let app = session.connect().await;
+    let mut messages = MessageStream::from(&app);
+    app.request_name(NOTES).await.unwrap();
+    let client = session.client().await;
+    let path = session.file("notes.txt", "Buy bread");
+    let writable = File::options().read(true).write(true).open(&path).unwrap();
+    let (pipe, _writer) = std::io::pipe().unwrap();
+    for (file, problem) in [
+        (OwnedFd::from(writable), Some("open for writing")),
+        (OwnedFd::from(pipe), Some("not a regular file")),
+        (
+            File::open("/dev/zero").unwrap().into(),
+            Some("not a regular file"),
+        ),
+        (
+            File::open(session.dir.path()).unwrap().into(),
+            Some("not a regular file"),
+        ),
+        (File::open(&path).unwrap().into(), None),
+    ] {
+        let caller = client.clone();
+        let export = tokio::spawn(async move {
+            caller
+                .invoke("1", NOTES, "export-notes", "", InvokeOptions::default())
+                .await
+        });
+        let call = next_call(&mut messages, "Invoke").await;
+        let outcome = Outcome {
+            files: Some(vec![("x".into(), "text/plain".into(), file.into())]),
+            ..Outcome::default()
+        };
+        app.reply(&call.header(), &outcome).await.unwrap();
+        match (export.await.unwrap(), problem) {
+            (Ok(outcome), None) => assert_eq!(outcome.files.unwrap().len(), 1),
+            (Err(Error::Failed(error)), Some(problem)) => {
+                assert!(error.contains(problem), "{error}");
+            }
+            (outcome, _) => panic!("{problem:?}: {outcome:?}"),
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

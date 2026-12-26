@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -57,6 +57,7 @@ impl Notes {
             "search-notes" => Ok(self.search(text(&arguments, "query")?)),
             "delete-note" => self.delete(text(&arguments, "id")?),
             "import-note" => self.import(text(&arguments, "file")?, options),
+            "export-notes" => self.export(),
             "check-notes" => self.check(&emitter, invocation).await,
             _ => Err(Error::NotFound(format!("no action “{action}”"))),
         }
@@ -137,6 +138,24 @@ impl Notes {
             .map_err(|error| Error::Failed(error.to_string()))?;
         locked(&self.notes).push(note);
         Ok(said("Imported".to_owned()))
+    }
+
+    fn export(&self) -> Result<Outcome, Error> {
+        let failed = |error: std::io::Error| Error::Failed(error.to_string());
+        let mut file = tempfile::NamedTempFile::new().map_err(failed)?;
+        for note in locked(&self.notes).iter() {
+            writeln!(file, "{note}").map_err(failed)?;
+        }
+        // Opened again to give away no permission to write. The descriptor outlives the path.
+        let readable = OwnedFd::from(File::open(file.path()).map_err(failed)?);
+        Ok(Outcome {
+            files: Some(vec![(
+                "notes.txt".to_owned(),
+                "text/plain".to_owned(),
+                readable.into(),
+            )]),
+            ..said("Exported".to_owned())
+        })
     }
 
     async fn check(&self, emitter: &SignalEmitter<'_>, invocation: &str) -> Result<Outcome, Error> {

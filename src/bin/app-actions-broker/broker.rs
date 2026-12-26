@@ -13,6 +13,7 @@ use app_actions::{
     Description, Error, InvokeOptions, Match, Outcome, PassedFile, Provider1Proxy, SearchOptions,
     parse_arguments, process_outside_sandbox, provider_path,
 };
+use rustix::fs::{FileType, OFlags};
 use serde_json::Value;
 use tokio::task::JoinSet;
 use zbus::fdo::DBusProxy;
@@ -188,7 +189,7 @@ impl Broker {
         };
         let mut answer = std::pin::pin!(provider.invoke(&started.id, action, &arguments, sent));
         tokio::select! {
-            outcome = &mut answer => return outcome,
+            outcome = &mut answer => return checked(outcome?),
             () = started.cancel.notified() => {}
         }
         let cancellation = async {
@@ -198,7 +199,7 @@ impl Broker {
             std::future::pending::<Infallible>().await
         };
         tokio::select! {
-            outcome = &mut answer => outcome,
+            outcome = &mut answer => checked(outcome?),
             never = cancellation => match never {},
         }
     }
@@ -444,13 +445,30 @@ fn check_files(action: &Action, arguments: &Value, files: &[PassedFile]) -> Resu
             "the arguments name the files {expected:?} and the call passes {passed:?}"
         )));
     }
+    check_descriptors(files).map_err(Error::InvalidArguments)
+}
+
+/// Refuses a result with a file that could block or harm the client that reads it.
+fn checked(outcome: Outcome) -> Result<Outcome, Error> {
+    check_descriptors(outcome.files.as_deref().unwrap_or_default()).map_err(|error| {
+        Error::Failed(format!(
+            "the action ended, but the app returned a file that is not valid: {error}"
+        ))
+    })?;
+    Ok(outcome)
+}
+
+/// Only regular files open for reading and nothing else may pass, in either direction.
+fn check_descriptors(files: &[PassedFile]) -> Result<(), String> {
     for (name, _, file) in files {
-        let flags = rustix::fs::fcntl_getfl(file.as_fd())
-            .map_err(|error| Error::InvalidArguments(format!("“{name}”: {error}")))?;
-        if flags & rustix::fs::OFlags::ACCMODE != rustix::fs::OFlags::RDONLY {
-            return Err(Error::InvalidArguments(format!(
-                "“{name}” is open for writing"
-            )));
+        let failed = |error: rustix::io::Errno| format!("“{name}”: {error}");
+        let flags = rustix::fs::fcntl_getfl(file.as_fd()).map_err(failed)?;
+        if flags & OFlags::ACCMODE != OFlags::RDONLY {
+            return Err(format!("“{name}” is open for writing"));
+        }
+        let mode = rustix::fs::fstat(file.as_fd()).map_err(failed)?.st_mode;
+        if flags.contains(OFlags::PATH) || !FileType::from_raw_mode(mode).is_file() {
+            return Err(format!("“{name}” is not a regular file open for reading"));
         }
     }
     Ok(())

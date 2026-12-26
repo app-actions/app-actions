@@ -1,5 +1,6 @@
 //! Types of the App Actions draft shared by the broker, its clients and providers.
 
+pub mod files;
 pub mod locale;
 pub mod manifest;
 

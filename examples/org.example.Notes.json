@@ -61,6 +61,13 @@
       }
     },
     {
+      "id": "export-notes",
+      "title": "Export Notes",
+      "title[es]": "Exportar notas",
+      "description": "Returns a text file with every note, one per line.",
+      "effect": "read"
+    },
+    {
       "id": "check-notes",
       "title": "Check Notes",
       "title[es]": "Revisar notas",

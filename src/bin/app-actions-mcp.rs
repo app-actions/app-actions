@@ -4,9 +4,13 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::io::{self, Write as _};
 use std::os::fd::OwnedFd;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::Duration;
 
-use app_actions::{Broker1Proxy, InvokeOptions, PassedFile, SearchOptions, broker_is_missing};
+use app_actions::{
+    Broker1Proxy, InvokeOptions, PassedFile, SearchOptions, broker_is_missing, files,
+};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -14,6 +18,8 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 const PROTOCOLS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
 const DEFAULT_LIMIT: u32 = 10;
 const MOST_RESULTS: u32 = 50;
+/// How long a file from an app is kept.
+const KEPT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const INSTRUCTIONS: &str = "Runs actions of the apps on this person's Linux desktop. \
 Find one with search_actions, read its arguments with describe_action, then use run_action. \
 The person may be asked first; if they refuse, do not try another way. \
@@ -34,6 +40,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         client: OnceLock::new(),
         followed: Mutex::default(),
     });
+    if let Some(folder) = received() {
+        tokio::task::spawn_blocking(move || remove_old(&folder));
+    }
     let mut progress = bridge.broker.receive_progress().await?;
     let follower = Arc::clone(&bridge);
     tokio::spawn(async move {
@@ -197,17 +206,20 @@ impl Bridge {
             .and_then(|data| serde_json::from_str::<Value>(&data).ok())
             .filter(Value::is_object);
         content.extend(data.as_ref().map(Value::to_string));
-        for (name, media_type, _) in outcome.files.into_iter().flatten() {
-            content.push(format!(
-                "The app also returned the file “{name}” ({media_type}), which this bridge cannot hand over yet."
-            ));
+        let returned = outcome.files.unwrap_or_default();
+        let has_files = !returned.is_empty();
+        if has_files {
+            content.extend(handed_over(returned).await);
         }
         let content: Vec<Value> = content
             .into_iter()
             .map(|text| json!({"type": "text", "text": text}))
             .collect();
         let mut result = json!({"content": content, "isError": false});
-        if let Some(data) = data {
+        // Some clients show only the structured part, which has no place for the files.
+        if let Some(data) = data
+            && !has_files
+        {
             result["structuredContent"] = data;
         }
         Ok(result)
@@ -240,6 +252,45 @@ fn opened(name: &str, path: &str) -> Result<PassedFile, String> {
     let file = OwnedFd::from(std::fs::File::open(path).map_err(failed)?);
     let media_type = "application/octet-stream".to_owned();
     Ok((name.to_owned(), media_type, file.into()))
+}
+
+/// Where the files of the apps go: the client reads them there or moves them.
+fn received() -> Option<PathBuf> {
+    let cache = xdg::BaseDirectories::new().get_cache_home()?;
+    Some(cache.join("app-actions/files"))
+}
+
+/// Says where each file is. The action is done, so a failure here does not undo it.
+async fn handed_over(returned: Vec<PassedFile>) -> Vec<String> {
+    let Some(folder) = received() else {
+        return vec!["The files were not saved: there is no home folder.".to_owned()];
+    };
+    match files::save(returned, folder).await {
+        Ok(paths) => paths
+            .iter()
+            .map(|path| {
+                format!(
+                    "File from the app, kept for a week: {}. Copy it to keep it longer.",
+                    path.display()
+                )
+            })
+            .collect(),
+        Err(error) => vec![format!(
+            "The action ended, but its files were not saved: {error}"
+        )],
+    }
+}
+
+fn remove_old(folder: &Path) {
+    for entry in folder.read_dir().into_iter().flatten().flatten() {
+        let old = entry.metadata().is_ok_and(|entry| {
+            let age = entry.modified().ok().and_then(|time| time.elapsed().ok());
+            entry.is_file() && age.is_some_and(|age| age > KEPT)
+        });
+        if old && let Err(error) = std::fs::remove_file(entry.path()) {
+            eprintln!("{} was not removed: {error}", entry.path().display());
+        }
+    }
 }
 
 fn text<'a>(arguments: &'a Value, name: &str) -> Result<&'a str, String> {
@@ -305,7 +356,7 @@ fn tools() -> Value {
         },
         {
             "name": "run_action",
-            "description": "Runs an action. The person is asked first when it may destroy something or receives a file.",
+            "description": "Runs an action. The person is asked first when it may destroy something or receives a file. Gives the paths of the files the app returns.",
             "inputSchema": {"type": "object", "properties": run, "required": ["app", "action"]},
             "annotations": {"readOnlyHint": false, "destructiveHint": true},
         },
