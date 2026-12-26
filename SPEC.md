@@ -100,7 +100,8 @@ unknown `effect` as `destroy` and MUST ignore unknown fields.
   send on what it parsed and showed, not the client's text, so that a repeated key
   cannot mean one thing to the person and another to the app. The provider MUST
   validate it, even if the broker already did.
-- `fraction` goes from 0 to 1; a negative value means unknown.
+- `fraction` goes from 0 to 1; a negative value means unknown. A client that shows
+  progress SHOULD show the `message` then too: it may say what the person has to do.
 - After `Cancel`, a pending `Invoke` MUST still answer: with `Error.Cancelled`,
   or with its result if it had already finished. `Cancel` of an invocation the
   provider does not know MUST answer `Error.NotFound`; that of one it cannot stop

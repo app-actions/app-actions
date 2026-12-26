@@ -18,6 +18,8 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 const PROTOCOLS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
 const DEFAULT_LIMIT: u32 = 10;
 const MOST_RESULTS: u32 = 50;
+/// What a progress goes up by when the app says no more than before.
+const SMALLEST_STEP: f64 = 1e-6;
 /// How long a file from an app is kept.
 const KEPT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const INSTRUCTIONS: &str = "Runs actions of the apps on this person's Linux desktop. \
@@ -29,7 +31,7 @@ struct Bridge {
     broker: Broker1Proxy<'static>,
     client: OnceLock<String>,
     /// Progress tokens by invocation.
-    followed: Mutex<HashMap<String, Value>>,
+    followed: Mutex<HashMap<String, Followed>>,
 }
 
 #[tokio::main]
@@ -120,7 +122,8 @@ impl Bridge {
             Some("run_action") => {
                 let token = &params["_meta"]["progressToken"];
                 if !token.is_null() {
-                    self.followed().insert(invocation.to_owned(), token.clone());
+                    self.followed()
+                        .insert(invocation.to_owned(), Followed::new(token.clone()));
                 }
                 let answer = self.run(invocation, arguments).await;
                 self.followed().remove(invocation);
@@ -226,19 +229,45 @@ impl Bridge {
     }
 
     fn report(&self, invocation: &str, fraction: f64, message: &str) {
-        let token = self.followed().get(invocation).cloned();
-        if let Some(token) = token
-            && fraction >= 0.0
-        {
-            send(
-                &json!({"jsonrpc": "2.0", "method": "notifications/progress", "params": {
-                "progressToken": token, "progress": fraction, "total": 1.0, "message": message}}),
-            );
+        let params = self
+            .followed()
+            .get_mut(invocation)
+            .map(|followed| followed.step(fraction, message));
+        if let Some(params) = params {
+            send(&json!({"jsonrpc": "2.0", "method": "notifications/progress", "params": params}));
         }
     }
 
-    fn followed(&self) -> std::sync::MutexGuard<'_, HashMap<String, Value>> {
+    fn followed(&self) -> std::sync::MutexGuard<'_, HashMap<String, Followed>> {
         self.followed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// An action whose progress the client asked for.
+#[derive(Debug)]
+struct Followed {
+    token: Value,
+    shown: f64,
+}
+
+impl Followed {
+    fn new(token: Value) -> Self {
+        Self {
+            token,
+            shown: -SMALLEST_STEP,
+        }
+    }
+
+    /// The parameters of the next notification. MCP wants every one to go up, also
+    /// those of an app that does not know how far it is or that goes back.
+    fn step(&mut self, fraction: f64, message: &str) -> Value {
+        self.shown = fraction.min(1.0).max(self.shown + SMALLEST_STEP);
+        let mut params =
+            json!({"progressToken": self.token, "progress": self.shown, "message": message});
+        if fraction >= 0.0 {
+            params["total"] = json!(1.0);
+        }
+        params
     }
 }
 
@@ -361,4 +390,29 @@ fn tools() -> Value {
             "annotations": {"readOnlyHint": false, "destructiveHint": true},
         },
     ]})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_always_goes_up_and_keeps_its_message() {
+        let mut followed = Followed::new(json!("p"));
+        let mut last = -1.0;
+        for (fraction, known) in [
+            (-1.0, false),
+            (-1.0, false),
+            (0.5, true),
+            (0.2, true),
+            (1.0, true),
+        ] {
+            let step = followed.step(fraction, "PIN 1234");
+            let shown = step["progress"].as_f64().unwrap();
+            assert!(shown > last, "{step}");
+            assert_eq!(step["total"].is_number(), known);
+            assert_eq!(step["message"], "PIN 1234");
+            last = shown;
+        }
+    }
 }
