@@ -146,6 +146,11 @@ does and some notification libraries do to serve `org.freedesktop.Application`, 
 actions on that same connection, or take the name before the library. Otherwise callers get
 `UnknownInterface`.
 
+The `Exec` line of the D-Bus service has to start the app without a window, for instance with an
+argument that says so: most actions only return something. Take the name as the app starts. If a
+library takes it later, such as at the first notification, D-Bus keeps the caller waiting until
+it gives up.
+
 A Flatpak app also needs `--talk-name=io.github.app_actions.Broker` in its `finish-args`.
 Flatpak does not export the manifest, so the app has to answer `GetManifest`; the broker
 starts it once to ask, after the person allows it.
