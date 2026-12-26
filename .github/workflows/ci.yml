@@ -41,9 +41,11 @@ jobs:
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
       # Ubuntu keeps unprivileged programs from making the namespaces of the sandbox.
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      # The test runs this program inside the sandbox; `cargo test --test` leaves it out.
+      - run: nix develop -c cargo build --locked --example notes
       - run: >
           nix shell --inputs-from . nixpkgs#flatpak nixpkgs#patchelf -c
-          nix develop -c cargo test --locked --examples --test session -- --ignored
+          nix develop -c cargo test --locked --test session -- --ignored
 
   package:
     runs-on: ubuntu-latest
