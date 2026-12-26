@@ -1,10 +1,13 @@
 //! Asks the person, in a dialog of the desktop or on a terminal.
 
 use std::fmt::Write as _;
-use std::io::{self, BufRead, IsTerminal};
+use std::io::{self, IsTerminal};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError};
+use std::time::Duration;
 
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde_json::Value;
 use tokio::sync::{Mutex, mpsc};
 use zbus::Connection;
@@ -54,6 +57,8 @@ pub(crate) struct Consent {
 #[derive(Debug)]
 struct Terminal {
     lines: Mutex<mpsc::UnboundedReceiver<String>>,
+    /// Held while what was typed goes from the terminal to `lines`.
+    reading: Arc<std::sync::Mutex<()>>,
 }
 
 impl Consent {
@@ -98,25 +103,44 @@ impl Consent {
 impl Terminal {
     fn open() -> io::Result<Self> {
         let (sender, lines) = mpsc::unbounded_channel();
+        let reading = Arc::new(std::sync::Mutex::new(()));
+        let turn = Arc::clone(&reading);
         std::thread::Builder::new()
             .name("terminal".to_owned())
             .spawn(move || {
-                for line in io::stdin().lock().lines().map_while(Result::ok) {
-                    if sender.send(line).is_err() {
-                        break;
-                    }
+                if let Err(error) = pass_lines_on(&turn, &sender) {
+                    eprintln!("the terminal cannot be read: {error}");
                 }
             })?;
         Ok(Self {
             lines: Mutex::new(lines),
+            reading,
         })
+    }
+
+    /// Drops what was typed until now, also what nobody has read yet.
+    async fn forget_typed(&self, lines: &mut mpsc::UnboundedReceiver<String>) -> io::Result<()> {
+        while !lines.is_closed() {
+            {
+                let _turn = self.reading.lock().unwrap_or_else(PoisonError::into_inner);
+                if !is_typed(Some(&Timespec::default()))? {
+                    while lines.try_recv().is_ok() {}
+                    return Ok(());
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        Ok(())
     }
 
     /// A closed terminal refuses.
     async fn ask(&self, question: &Question<'_>, offer_to_remember: bool) -> Answer {
         let mut lines = self.lines.lock().await;
         // What was typed before the question is not an answer to it.
-        while lines.try_recv().is_ok() {}
+        if let Err(error) = self.forget_typed(&mut lines).await {
+            eprintln!("refused, the terminal cannot be read: {error}");
+            return Answer::No;
+        }
         let answers = if offer_to_remember {
             "y/N/always"
         } else {
@@ -134,6 +158,40 @@ impl Terminal {
             Some("y" | "yes") => Answer::Once,
             Some("always") if offer_to_remember => Answer::Always,
             _ => Answer::No,
+        }
+    }
+}
+
+/// Waits until there is something to read, or its end, for as long as `timeout`.
+fn is_typed(timeout: Option<&Timespec>) -> io::Result<bool> {
+    let stdin = io::stdin();
+    let mut waiting = [PollFd::new(&stdin, PollFlags::IN)];
+    Ok(rustix::io::retry_on_intr(|| poll(&mut waiting, timeout))? > 0)
+}
+
+/// Sends each line until the terminal closes.
+fn pass_lines_on(
+    turn: &std::sync::Mutex<()>,
+    lines: &mpsc::UnboundedSender<String>,
+) -> io::Result<()> {
+    let mut typed = Vec::new();
+    let mut chunk = [0; 1024];
+    loop {
+        is_typed(None)?;
+        let _turn = turn.lock().unwrap_or_else(PoisonError::into_inner);
+        let read = rustix::io::retry_on_intr(|| rustix::io::read(io::stdin(), &mut chunk))?;
+        if read == 0 {
+            return Ok(());
+        }
+        typed.extend_from_slice(&chunk[..read]);
+        while let Some(end) = typed.iter().position(|byte| *byte == b'\n') {
+            let line: Vec<u8> = typed.drain(..=end).collect();
+            if lines
+                .send(String::from_utf8_lossy(&line).into_owned())
+                .is_err()
+            {
+                return Ok(());
+            }
         }
     }
 }
