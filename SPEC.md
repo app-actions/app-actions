@@ -31,6 +31,12 @@ The provider:
   app ID as for `DBusActivatable`: a `/` in front, `.` turned into `/` and `-`
   into `_`.
 
+A Flatpak provider MUST also have
+`--talk-name=io.github.app_actions.Broker` in its `finish-args`. Without it the
+[bus filter](https://github.com/flatpak/xdg-dbus-proxy/blob/main/flatpak-proxy.c)
+hides the owner of that name, and the provider cannot make the check of
+section 7.
+
 The broker MUST ignore an entry with `Hidden=true`. An entry with
 `NoDisplay=true` is valid.
 
@@ -93,8 +99,23 @@ unknown `effect` as `destroy` and MUST ignore unknown fields.
 - After `Cancel`, a pending `Invoke` MUST still answer: with `Error.Cancelled`,
   or with its result if it had already finished. `Cancel` of an unknown
   invocation does nothing.
-- Unknown `options` MUST be ignored. v0 defines `client-name` (`s`), the name to
-  show for the client, which is not verified.
+- Unknown `options` MUST be ignored. v0 defines:
+  - `client-name` (`s`): the name to show for the client, which is not verified;
+  - `files` (`a(ssh)`): the files the action receives, as below.
+
+### Files an action receives
+
+An argument that is a file is a string with `"format": "file"` in `input`. Its
+value is the name of one entry of `files`: name, media type and read-only file
+descriptor. Names are unique in a call.
+
+- A client MUST NOT pass a path in place of a file, and a provider MUST NOT open
+  a path found in such an argument.
+- The broker MUST refuse with `Error.InvalidArguments` a file argument with no
+  entry, an entry no argument names, and a descriptor open for writing.
+- A bridge that takes paths, as one for MCP does, MUST open them with no more
+  access than its client has. When the client is in a sandbox and the bridge is
+  not, the bridge MUST accept only folders the person has chosen.
 
 ### Result
 
@@ -128,6 +149,10 @@ on the bus name `io.github.app_actions.Broker` at `/io/github/app_actions/Broker
 - `Search` returns `app`, `app-name`, `action`, `title` and `effect`, all `s`,
   for allowed apps only. An empty query matches everything. The option `limit`
   (`u`) caps the answer.
+- `Search` MUST return the most relevant actions first; how it ranks them is up
+  to the broker. Between apps that match equally and open the same type, the
+  person's default app goes first.
+- A bridge to a language model MUST set `limit`.
 - `Describe` adds `description`, `input` and `output`, the last two as JSON.
 - The client chooses `invocation`, unique among its own running ones. The broker
   MUST use an ID of its own towards the provider.
@@ -143,6 +168,9 @@ language model, does not have to load every schema of every app.
 - An app MUST be off until the person allows it.
 - The broker MUST ask before a `destroy` action, showing the client, the app, the
   action's title and its arguments. The person MAY choose not to be asked again.
+- The broker MUST also ask before it hands a file to an app, whatever the
+  `effect`, and show the file's path as the system reports it for the descriptor,
+  not only the name the client gave.
 - A question that is closed or cannot be shown counts as a refusal.
 - The broker MUST refuse clients in a sandbox. v0 defines no permission for them.
 
@@ -156,6 +184,11 @@ language model, does not have to load every schema of every app.
   specification does not protect against such a process.
 - **`effect` is a claim by the app**, not a guarantee. Allowing an app means
   trusting what it says about its actions.
+- **Search ranking can be gamed.** An app may fill its description with keywords
+  to receive data meant for another. The broker SHOULD weigh titles over
+  descriptions.
+- **A descriptor fixes which file is passed, not its content**, which may change
+  after the person allows it.
 - **Client names are not verified.** The broker SHOULD also show what it can learn
   from the bus about the calling process.
 - **Prompt injection.** Titles, descriptions and results may hold text written to
@@ -166,12 +199,3 @@ language model, does not have to load every schema of every app.
 
 Remote access, the system bus, MCP resources and prompts, choosing one of
 several windows, and standard actions shared between apps.
-
-## 9. Open questions
-
-1. Can a Flatpak app check the owner of the broker's name with the default bus
-   filter, or does it need `--talk-name=io.github.app_actions.Broker`?
-2. How does a client pass a file to an action: a path, or a file descriptor?
-3. Should `Search` rank results, or leave the order to each broker?
-4. Is `app-actions` clear enough, given that Android already has a feature called
-   App Actions?
