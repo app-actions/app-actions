@@ -1,0 +1,31 @@
+{
+  "version": 0,
+  "actions": [
+    {
+      "id": "search-notes",
+      "title": "Search Notes",
+      "title[es]": "Buscar notas",
+      "description": "Finds notes whose title or text contains the query. Returns at most 50, newest first.",
+      "effect": "read",
+      "input": {
+        "type": "object",
+        "properties": { "query": { "type": "string" } },
+        "required": ["query"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "delete-note",
+      "title": "Delete Note",
+      "title[es]": "Eliminar nota",
+      "description": "Deletes one note for good. It cannot be recovered.",
+      "effect": "destroy",
+      "input": {
+        "type": "object",
+        "properties": { "id": { "type": "string", "description": "The id that search-notes returns." } },
+        "required": ["id"],
+        "additionalProperties": false
+      }
+    }
+  ]
+}

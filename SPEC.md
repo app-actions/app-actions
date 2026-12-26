@@ -1,0 +1,177 @@
+# App Actions specification, v0 draft
+
+The words MUST, SHOULD and MAY are used as in
+[RFC 2119](https://www.rfc-editor.org/rfc/rfc2119).
+
+## 1. Roles
+
+- **Provider**: an app that offers actions.
+- **Broker**: the one service per session that finds providers, applies
+  permissions and runs actions.
+- **Client**: a program that searches for and runs actions through the broker.
+
+All of them use the session bus.
+
+## 2. Registration
+
+A provider is registered by its desktop entry, which MUST list the interface in
+the standard
+[`Implements`](https://specifications.freedesktop.org/desktop-entry-spec/latest/interfaces.html)
+key:
+
+```
+Implements=io.github.app_actions.Provider1
+```
+
+The provider:
+
+- MUST own its app ID as a bus name;
+- MUST install a D-Bus service file for that name;
+- MUST serve `io.github.app_actions.Provider1` at the object path made from its
+  app ID as for `DBusActivatable`: a `/` in front, `.` turned into `/` and `-`
+  into `_`.
+
+The broker MUST ignore an entry with `Hidden=true`. An entry with
+`NoDisplay=true` is valid.
+
+## 3. Manifest
+
+The manifest lists the actions. A provider SHOULD install it at
+
+```
+<datadir>/app-actions/<app-id>.json
+```
+
+where `<datadir>` is `$XDG_DATA_HOME` or a folder of `$XDG_DATA_DIRS`; the first
+one found wins. The broker reads it without starting the app.
+
+When there is no file, the broker calls `GetManifest` once the person has allowed
+the app, and MAY keep the answer until the desktop entry changes or
+`ManifestChanged` is emitted. Two kinds of provider need this:
+
+- apps whose actions depend on their state;
+- Flatpak apps, since Flatpak exports a fixed list of folders and this is not
+  one of them.
+
+| Field | Required | Meaning |
+|---|---|---|
+| `version` | yes | `0` |
+| `actions` | yes | An array of actions |
+
+Each action:
+
+| Field | Required | Meaning |
+|---|---|---|
+| `id` | yes | Unique in the app, `[a-z][a-z0-9-]{0,39}` |
+| `title` | yes | Short name shown to people. `title[es]` holds a translation, as in desktop entries |
+| `description` | yes | What it does, its units and its side effects, in English |
+| `effect` | no | `read`, `change` or `destroy`. Default: `destroy` |
+| `input` | no | JSON Schema (2020-12) of the arguments, of type `object`. Default: no arguments |
+| `output` | no | JSON Schema of the result's `data` |
+
+`read` changes nothing. `change` can be undone or only adds. `destroy` may lose
+data or cannot be undone, such as sending a message. The broker MUST treat an
+unknown `effect` as `destroy` and MUST ignore unknown fields.
+
+## 4. Provider interface
+
+[`io.github.app_actions.Provider1`](interfaces/io.github.app_actions.Provider1.xml)
+
+| Member | Signature |
+|---|---|
+| `GetManifest` | `() → (s manifest)` |
+| `Invoke` | `(s invocation, s action, s arguments, a{sv} options) → (a{sv} result)` |
+| `Cancel` | `(s invocation)` |
+| `Progress` | signal `(s invocation, d fraction, s message)` |
+| `ManifestChanged` | signal `()` |
+
+- `Invoke` answers when the action ends. The broker MUST NOT use the default
+  timeout of its D-Bus library.
+- `arguments` is a JSON object. The provider MUST validate it, even if the broker
+  already did.
+- `fraction` goes from 0 to 1; a negative value means unknown.
+- After `Cancel`, a pending `Invoke` MUST still answer: with `Error.Cancelled`,
+  or with its result if it had already finished. `Cancel` of an unknown
+  invocation does nothing.
+- Unknown `options` MUST be ignored. v0 defines `client-name` (`s`), the name to
+  show for the client, which is not verified.
+
+### Result
+
+| Key | Type | Meaning |
+|---|---|---|
+| `text` | `s` | The result in words |
+| `data` | `s` | The result as a JSON object |
+| `files` | `a(ssh)` | Name, media type and read-only file descriptor |
+
+All keys are optional. Large content SHOULD go in `files`, not in `text`.
+
+### Errors
+
+Under `io.github.app_actions.Error`: `NotFound`, `InvalidArguments`, `Denied`,
+`Cancelled` and `Failed`. The message is written to be read by the client.
+
+## 5. Broker interface
+
+[`io.github.app_actions.Broker1`](interfaces/io.github.app_actions.Broker1.xml),
+on the bus name `io.github.app_actions.Broker` at `/io/github/app_actions/Broker`.
+
+| Member | Signature |
+|---|---|
+| `Search` | `(s query, a{sv} options) → (aa{sv} actions)` |
+| `Describe` | `(s app, s action) → (a{sv} description)` |
+| `Invoke` | `(s invocation, s app, s action, s arguments, a{sv} options) → (a{sv} result)` |
+| `Cancel` | `(s invocation)` |
+| `Progress` | signal `(s invocation, d fraction, s message)` |
+| `ActionsChanged` | signal `()` |
+
+- `Search` returns `app`, `app-name`, `action`, `title` and `effect`, all `s`,
+  for allowed apps only. An empty query matches everything. The option `limit`
+  (`u`) caps the answer.
+- `Describe` adds `description`, `input` and `output`, the last two as JSON.
+- The client chooses `invocation`, unique among its own running ones. The broker
+  MUST use an ID of its own towards the provider.
+- `Progress` MUST be sent only to the client that started the invocation, and
+  only that client can cancel it.
+- When a client leaves the bus, the broker MUST cancel its invocations.
+
+Search and description are separate so that a client with little room, such as a
+language model, does not have to load every schema of every app.
+
+## 6. Permissions
+
+- An app MUST be off until the person allows it.
+- The broker MUST ask before a `destroy` action, showing the client, the app, the
+  action's title and its arguments. The person MAY choose not to be asked again.
+- A question that is closed or cannot be shown counts as a refusal.
+- The broker MUST refuse clients in a sandbox. v0 defines no permission for them.
+
+## 7. Security
+
+- **Who may call a provider.** `Invoke`, `Cancel` and `GetManifest` MUST be
+  refused unless the sender is the current owner of
+  `io.github.app_actions.Broker`.
+- **What that does not stop.** A process of the same user outside a sandbox can
+  take the broker's name before the broker does, or change its settings. This
+  specification does not protect against such a process.
+- **`effect` is a claim by the app**, not a guarantee. Allowing an app means
+  trusting what it says about its actions.
+- **Client names are not verified.** The broker SHOULD also show what it can learn
+  from the bus about the calling process.
+- **Prompt injection.** Titles, descriptions and results may hold text written to
+  steer a language model. A bridge to one MUST mark them as coming from the app
+  and MUST NOT present them as instructions.
+
+## 8. Not in v0
+
+Remote access, the system bus, MCP resources and prompts, choosing one of
+several windows, and standard actions shared between apps.
+
+## 9. Open questions
+
+1. Can a Flatpak app check the owner of the broker's name with the default bus
+   filter, or does it need `--talk-name=io.github.app_actions.Broker`?
+2. How does a client pass a file to an action: a path, or a file descriptor?
+3. Should `Search` rank results, or leave the order to each broker?
+4. Is `app-actions` clear enough, given that Android already has a feature called
+   App Actions?

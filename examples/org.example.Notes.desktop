@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Notes
+Exec=example-notes
+Icon=org.example.Notes
+Implements=io.github.app_actions.Provider1

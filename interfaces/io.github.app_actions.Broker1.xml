@@ -1,0 +1,33 @@
+<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
+<node>
+  <interface name="io.github.app_actions.Broker1">
+    <method name="Search">
+      <arg name="query" type="s" direction="in"/>
+      <arg name="options" type="a{sv}" direction="in"/>
+      <arg name="actions" type="aa{sv}" direction="out"/>
+    </method>
+    <method name="Describe">
+      <arg name="app" type="s" direction="in"/>
+      <arg name="action" type="s" direction="in"/>
+      <arg name="description" type="a{sv}" direction="out"/>
+    </method>
+    <method name="Invoke">
+      <arg name="invocation" type="s" direction="in"/>
+      <arg name="app" type="s" direction="in"/>
+      <arg name="action" type="s" direction="in"/>
+      <arg name="arguments" type="s" direction="in"/>
+      <arg name="options" type="a{sv}" direction="in"/>
+      <arg name="result" type="a{sv}" direction="out"/>
+    </method>
+    <method name="Cancel">
+      <arg name="invocation" type="s" direction="in"/>
+    </method>
+    <signal name="Progress">
+      <arg name="invocation" type="s"/>
+      <arg name="fraction" type="d"/>
+      <arg name="message" type="s"/>
+    </signal>
+    <signal name="ActionsChanged"/>
+  </interface>
+</node>
