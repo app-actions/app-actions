@@ -93,7 +93,9 @@ unknown `effect` as `destroy` and MUST ignore unknown fields.
 
 - `Invoke` answers when the action ends. The broker MUST NOT use the default
   timeout of its D-Bus library.
-- `arguments` is a JSON object. The provider MUST validate it, even if the broker
+- `arguments` is a JSON object; an empty string stands for `{}`. The broker MUST
+  send on what it parsed and showed, not the client's text, so that a repeated key
+  cannot mean one thing to the person and another to the app. The provider MUST validate it, even if the broker
   already did.
 - `fraction` goes from 0 to 1; a negative value means unknown.
 - After `Cancel`, a pending `Invoke` MUST still answer: with `Error.Cancelled`,
@@ -105,7 +107,8 @@ unknown `effect` as `destroy` and MUST ignore unknown fields.
 
 ### Files an action receives
 
-An argument that is a file is a string with `"format": "file"` in `input`. Its
+An argument that is a file is a top-level property of `input` of type `string`
+with `"format": "file"`. Its
 value is the name of one entry of `files`: name, media type and read-only file
 descriptor. Names are unique in a call.
 

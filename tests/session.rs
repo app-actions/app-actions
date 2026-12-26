@@ -1,0 +1,488 @@
+//! The broker, the example app and the MCP bridge on a private bus.
+
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Write};
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
+
+use app_actions::{
+    Broker1Proxy, Error, InvokeOptions, PassedFile, Provider1Proxy, SearchOptions, provider_path,
+};
+use futures_util::StreamExt;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use zbus::Connection;
+
+const NOTES: &str = "org.example.Notes";
+const PATIENCE: Duration = Duration::from_secs(20);
+
+struct Session {
+    dir: TempDir,
+    address: String,
+    bus: Child,
+    broker: Child,
+    terminal: ChildStdin,
+    shown: mpsc::Receiver<String>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        for child in [&mut self.broker, &mut self.bus] {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn lines_of(stream: impl std::io::Read + Send + 'static) -> mpsc::Receiver<String> {
+    let (sender, lines) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stream).lines().map_while(Result::ok) {
+            if sender.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    lines
+}
+
+fn wait_for(lines: &mpsc::Receiver<String>, text: &str) -> String {
+    let mut seen = String::new();
+    loop {
+        let line = lines
+            .recv_timeout(PATIENCE)
+            .unwrap_or_else(|_| panic!("“{text}” did not appear in: {seen}"));
+        seen.push_str(&line);
+        seen.push('\n');
+        if line.contains(text) {
+            return seen;
+        }
+    }
+}
+
+impl Session {
+    fn start(manifest_installed: bool) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        for folder in ["applications", "app-actions", "services"] {
+            fs::create_dir_all(data.join(folder)).unwrap();
+        }
+        let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+        fs::copy(
+            examples.join("org.example.Notes.desktop"),
+            data.join("applications/org.example.Notes.desktop"),
+        )
+        .unwrap();
+        if manifest_installed {
+            fs::copy(
+                examples.join("org.example.Notes.json"),
+                data.join("app-actions/org.example.Notes.json"),
+            )
+            .unwrap();
+        }
+        let notes = Path::new(env!("CARGO_BIN_EXE_app-actions-broker"))
+            .with_file_name("examples")
+            .join("notes");
+        fs::write(
+            data.join("services/org.example.Notes.service"),
+            format!("[D-BUS Service]\nName={NOTES}\nExec={}\n", notes.display()),
+        )
+        .unwrap();
+        let config = dir.path().join("bus.conf");
+        fs::write(
+            &config,
+            format!(
+                "<busconfig><type>session</type><listen>unix:path={0}/bus</listen>\
+                 <servicedir>{0}/data/services</servicedir>\
+                 <policy context=\"default\"><allow send_destination=\"*\" eavesdrop=\"true\"/>\
+                 <allow eavesdrop=\"true\"/>\
+                 <allow own=\"*\"/></policy></busconfig>",
+                dir.path().display()
+            ),
+        )
+        .unwrap();
+        let mut bus = Command::new("dbus-daemon")
+            .arg(format!("--config-file={}", config.display()))
+            .args(["--nofork", "--print-address"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("dbus-daemon is in the development shell");
+        let address = lines_of(bus.stdout.take().unwrap())
+            .recv_timeout(PATIENCE)
+            .unwrap();
+        let mut broker = Self::command(
+            dir.path(),
+            &address,
+            env!("CARGO_BIN_EXE_app-actions-broker"),
+        )
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+        let shown = lines_of(broker.stderr.take().unwrap());
+        wait_for(&shown, "broker is running");
+        Self {
+            terminal: broker.stdin.take().unwrap(),
+            dir,
+            address,
+            bus,
+            broker,
+            shown,
+        }
+    }
+
+    fn command(dir: &Path, address: &str, program: &str) -> Command {
+        let mut command = Command::new(program);
+        command
+            .env("DBUS_SESSION_BUS_ADDRESS", address)
+            .env("XDG_DATA_HOME", dir.join("data"))
+            .env("XDG_DATA_DIRS", dir.join("none"))
+            .env("XDG_CONFIG_HOME", dir.join("config"));
+        command
+    }
+
+    fn set_allowed(&self, change: &str) {
+        let program = env!("CARGO_BIN_EXE_app-actions-broker");
+        let done = Self::command(self.dir.path(), &self.address, program)
+            .args([change, NOTES])
+            .status()
+            .unwrap();
+        assert!(done.success());
+    }
+
+    async fn connect(&self) -> Connection {
+        zbus::connection::Builder::address(self.address.as_str())
+            .build()
+            .await
+            .unwrap()
+    }
+
+    async fn client(&self) -> Broker1Proxy<'static> {
+        Broker1Proxy::new(&self.connect().await).await.unwrap()
+    }
+
+    fn answer(&mut self, answer: &str) -> String {
+        let question = wait_for(&self.shown, "Allow?");
+        writeln!(self.terminal, "{answer}").unwrap();
+        question
+    }
+
+    fn file(&self, name: &str, text: &str) -> PathBuf {
+        let path = self.dir.path().join(name);
+        fs::write(&path, text).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        path
+    }
+}
+
+fn passed(name: &str, file: File) -> InvokeOptions {
+    let file: PassedFile = (name.into(), "text/plain".into(), OwnedFd::from(file).into());
+    InvokeOptions {
+        client_name: Some("Test".into()),
+        files: Some(vec![file]),
+    }
+}
+
+async fn invoke(
+    client: &Broker1Proxy<'_>,
+    action: &str,
+    arguments: Value,
+) -> Result<String, Error> {
+    client
+        .invoke(
+            "1",
+            NOTES,
+            action,
+            &arguments.to_string(),
+            InvokeOptions::default(),
+        )
+        .await
+        .map(|outcome| outcome.text.unwrap() + &outcome.data.unwrap_or_default())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_is_off_until_the_person_allows_it() {
+    let session = Session::start(true);
+    let client = session.client().await;
+    let found = client.search("", SearchOptions::default()).await.unwrap();
+    assert!(found.is_empty());
+    let refused = invoke(&client, "search-notes", json!({"query": ""})).await;
+    assert!(matches!(refused, Err(Error::Denied(_))), "{refused:?}");
+
+    session.set_allowed("allow");
+    let found = client.search("", SearchOptions::default()).await.unwrap();
+    assert_eq!(found.len(), 4);
+    let found = client
+        .search("delete a note", SearchOptions { limit: Some(1) })
+        .await
+        .unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].action, "delete-note");
+
+    session.set_allowed("disallow");
+    let refused = client.describe(NOTES, "search-notes").await;
+    assert!(matches!(refused, Err(Error::Denied(_))), "{refused:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn searching_starts_no_app_that_installs_its_manifest_and_running_does() {
+    let session = Session::start(true);
+    session.set_allowed("allow");
+    let client = session.client().await;
+    let bus = zbus::fdo::DBusProxy::new(client.inner().connection())
+        .await
+        .unwrap();
+    client.search("", SearchOptions::default()).await.unwrap();
+    client.describe(NOTES, "search-notes").await.unwrap();
+    assert!(!bus.name_has_owner(NOTES.try_into().unwrap()).await.unwrap());
+    let found = invoke(&client, "search-notes", json!({"query": "bread"})).await;
+    assert!(found.unwrap().contains("Buy bread"));
+    assert!(bus.name_has_owner(NOTES.try_into().unwrap()).await.unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_without_an_installed_manifest_is_asked_for_it() {
+    let session = Session::start(false);
+    session.set_allowed("allow");
+    let client = session.client().await;
+    let found = client.search("notes", SearchOptions::default()).await;
+    assert_eq!(found.unwrap().len(), 4);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_destructive_action_runs_only_when_the_person_says_yes() {
+    let mut session = Session::start(true);
+    session.set_allowed("allow");
+    let client = session.client().await;
+    // Typed before the question, so it answers nothing.
+    writeln!(session.terminal, "y").unwrap();
+    for (answer, left) in [("n", 2), ("", 2), ("y", 1)] {
+        let caller = client.clone();
+        let deletion =
+            tokio::spawn(async move { invoke(&caller, "delete-note", json!({"id": "0"})).await });
+        let question = session.answer(answer);
+        assert!(question.contains("Delete Note"), "{question}");
+        assert!(question.contains("id: \"0\""), "{question}");
+        let outcome = deletion.await.unwrap();
+        assert_eq!(outcome.is_ok(), answer == "y", "{outcome:?}");
+        let notes = invoke(&client, "search-notes", json!({"query": ""})).await;
+        assert!(notes.unwrap().starts_with(&format!("{left} notes")));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_reaches_the_app_only_after_the_person_sees_its_real_path() {
+    let mut session = Session::start(true);
+    session.set_allowed("allow");
+    let client = session.client().await;
+    let path = session.file("secret.txt", "Water the plants");
+    let caller = client.clone();
+    let file = File::open(&path).unwrap();
+    let import = tokio::spawn(async move {
+        let arguments = json!({"file": "holiday.txt"}).to_string();
+        caller
+            .invoke(
+                "1",
+                NOTES,
+                "import-note",
+                &arguments,
+                passed("holiday.txt", file),
+            )
+            .await
+    });
+    let question = session.answer("y");
+    assert!(question.contains(path.to_str().unwrap()), "{question}");
+    import.await.unwrap().unwrap();
+    let found = invoke(&client, "search-notes", json!({"query": "plants"})).await;
+    assert!(found.unwrap().contains("Water the plants"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_is_writable_missing_or_unasked_for_is_refused() {
+    let session = Session::start(true);
+    session.set_allowed("allow");
+    let client = session.client().await;
+    let path = session.file("note.txt", "x");
+    let writable = File::options().read(true).write(true).open(&path).unwrap();
+    let readable = || File::open(&path).unwrap();
+    for (action, arguments, options) in [
+        ("import-note", json!({"file": "n"}), passed("n", writable)),
+        (
+            "import-note",
+            json!({"file": "n"}),
+            InvokeOptions::default(),
+        ),
+        (
+            "import-note",
+            json!({"file": "other"}),
+            passed("n", readable()),
+        ),
+        (
+            "search-notes",
+            json!({"query": "n"}),
+            passed("n", readable()),
+        ),
+    ] {
+        let refused = client
+            .invoke("1", NOTES, action, &arguments.to_string(), options)
+            .await;
+        assert!(
+            matches!(refused, Err(Error::InvalidArguments(_))),
+            "{action} {arguments}: {refused:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_client_that_started_an_action_follows_and_cancels_it() {
+    let session = Session::start(true);
+    session.set_allowed("allow");
+    let (client, stranger) = (session.client().await, session.client().await);
+    let mut progress = client.receive_progress().await.unwrap();
+    let mut overheard = stranger.receive_progress().await.unwrap();
+    let caller = client.clone();
+    let check = tokio::spawn(async move { invoke(&caller, "check-notes", json!({})).await });
+    let first = tokio::time::timeout(PATIENCE, progress.next()).await;
+    let first = first.unwrap().unwrap();
+    assert_eq!(first.args().unwrap().invocation(), "1");
+    stranger.cancel("1").await.unwrap();
+    // Still alive after a stranger's cancellation.
+    for _ in 0..3 {
+        let step = tokio::time::timeout(PATIENCE, progress.next()).await;
+        step.unwrap().unwrap();
+    }
+    client.cancel("1").await.unwrap();
+    let outcome = check.await.unwrap();
+    assert!(matches!(outcome, Err(Error::Cancelled(_))), "{outcome:?}");
+    let heard = tokio::time::timeout(Duration::from_millis(200), overheard.next()).await;
+    assert!(heard.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_is_withdrawn_when_its_client_leaves() {
+    let mut session = Session::start(true);
+    session.set_allowed("allow");
+    let connection = session.connect().await;
+    let client = Broker1Proxy::new(&connection).await.unwrap();
+    let deletion =
+        tokio::spawn(async move { invoke(&client, "delete-note", json!({"id": "0"})).await });
+    wait_for(&session.shown, "Allow?");
+    connection.close().await.unwrap();
+    wait_for(&session.shown, "withdrawn");
+    writeln!(session.terminal, "y").unwrap();
+    assert!(deletion.await.unwrap().is_err());
+    let client = session.client().await;
+    let notes = invoke(&client, "search-notes", json!({"query": ""})).await;
+    assert!(notes.unwrap().starts_with("2 notes"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_refuses_whoever_is_not_the_broker() {
+    let session = Session::start(true);
+    let provider = Provider1Proxy::builder(&session.connect().await)
+        .destination(NOTES)
+        .path(provider_path(NOTES))
+        .build()
+        .await
+        .unwrap();
+    let options = InvokeOptions::default();
+    let refused = provider.invoke("1", "delete-note", r#"{"id":"0"}"#, options);
+    let refused = refused.await;
+    assert!(matches!(refused, Err(Error::Denied(_))), "{refused:?}");
+    let refused = provider.get_manifest().await;
+    assert!(matches!(refused, Err(Error::Denied(_))), "{refused:?}");
+}
+
+struct Agent {
+    bridge: Child,
+    input: ChildStdin,
+    output: mpsc::Receiver<String>,
+}
+
+impl Agent {
+    fn start(session: &Session) -> Self {
+        let program = env!("CARGO_BIN_EXE_app-actions-mcp");
+        let mut bridge = Session::command(session.dir.path(), &session.address, program)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        Self {
+            input: bridge.stdin.take().unwrap(),
+            output: lines_of(bridge.stdout.take().unwrap()),
+            bridge,
+        }
+    }
+
+    fn send(&mut self, message: &Value) {
+        writeln!(self.input, "{message}").unwrap();
+    }
+
+    fn next(&self) -> Value {
+        serde_json::from_str(&self.output.recv_timeout(PATIENCE).unwrap()).unwrap()
+    }
+
+    fn call(&mut self, id: u32, tool: &str, arguments: &Value) {
+        self.send(
+            &json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {
+            "name": tool, "arguments": arguments, "_meta": {"progressToken": "p"}}}),
+        );
+    }
+}
+
+impl Drop for Agent {
+    fn drop(&mut self) {
+        let _ = self.bridge.kill();
+        let _ = self.bridge.wait();
+    }
+}
+
+#[test]
+fn an_agent_finds_runs_and_cancels_actions_over_mcp() {
+    let mut session = Session::start(true);
+    session.set_allowed("allow");
+    let mut agent = Agent::start(&session);
+    agent.send(
+        &json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
+        "protocolVersion": "2025-06-18", "capabilities": {},
+        "clientInfo": {"name": "agent", "version": "1"}}}),
+    );
+    assert_eq!(agent.next()["result"]["protocolVersion"], "2025-06-18");
+    agent.send(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
+    assert_eq!(agent.next()["result"]["tools"].as_array().unwrap().len(), 3);
+
+    agent.call(2, "search_actions", &json!({"query": "import"}));
+    let found = agent.next();
+    let first = &found["result"]["structuredContent"]["actions"][0];
+    assert_eq!(first["action"], "import-note", "{found}");
+
+    let path = session.file("list.txt", "Milk and eggs");
+    agent.call(
+        3,
+        "run_action",
+        &json!({"app": NOTES, "action": "import-note", "arguments": {"file": "list"},
+            "files": {"list": path}}),
+    );
+    let question = session.answer("y");
+    assert!(question.contains("“agent”"), "{question}");
+    let imported = agent.next();
+    assert_eq!(imported["result"]["isError"], false, "{imported}");
+
+    let slow = json!({"app": NOTES, "action": "check-notes"});
+    agent.call(4, "run_action", &slow);
+    assert_eq!(agent.next()["params"]["progressToken"], "p");
+    agent.send(
+        &json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 4}}),
+    );
+    let stopped = loop {
+        let message = agent.next();
+        if message["id"] == 4 {
+            break message;
+        }
+    };
+    assert_eq!(stopped["result"]["isError"], true, "{stopped}");
+}

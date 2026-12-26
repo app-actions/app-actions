@@ -1,0 +1,163 @@
+//! The list of actions an app declares.
+
+use std::collections::HashSet;
+
+use serde::{Deserialize, Deserializer};
+use serde_json::{Value, json};
+
+const VERSION: u32 = 0;
+const LONGEST_ID: usize = 40;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ManifestError {
+    #[error("not a manifest: {0}")]
+    Syntax(#[from] serde_json::Error),
+    #[error("version {0} is not supported, only {VERSION}")]
+    Version(u32),
+    #[error("“{0}” is not a valid action id")]
+    ActionId(String),
+    #[error("the action “{0}” is listed twice")]
+    Duplicate(String),
+    #[error("the input of “{0}” is not a schema of type object")]
+    Input(String),
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Manifest {
+    version: u32,
+    pub actions: Vec<Action>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Action {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    #[serde(default)]
+    pub effect: Effect,
+    #[serde(default = "no_arguments")]
+    pub input: Value,
+    pub output: Option<Value>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Effect {
+    Read,
+    Change,
+    #[default]
+    Destroy,
+}
+
+impl Effect {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Change => "change",
+            Self::Destroy => "destroy",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Effect {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let effect = Value::deserialize(deserializer)?;
+        Ok(match effect.as_str() {
+            Some("read") => Self::Read,
+            Some("change") => Self::Change,
+            _ => Self::Destroy,
+        })
+    }
+}
+
+fn no_arguments() -> Value {
+    json!({"type": "object", "additionalProperties": false})
+}
+
+impl Manifest {
+    /// # Errors
+    ///
+    /// When the text does not follow the specification; one bad action refuses them all.
+    pub fn parse(text: &str) -> Result<Self, ManifestError> {
+        let manifest: Self = serde_json::from_str(text)?;
+        if manifest.version != VERSION {
+            return Err(ManifestError::Version(manifest.version));
+        }
+        let mut seen = HashSet::new();
+        for action in &manifest.actions {
+            if !valid_id(&action.id) {
+                return Err(ManifestError::ActionId(action.id.clone()));
+            }
+            if !seen.insert(&action.id) {
+                return Err(ManifestError::Duplicate(action.id.clone()));
+            }
+            if action.input["type"] != "object" {
+                return Err(ManifestError::Input(action.id.clone()));
+            }
+        }
+        Ok(manifest)
+    }
+
+    #[must_use]
+    pub fn action(&self, id: &str) -> Option<&Action> {
+        self.actions.iter().find(|action| action.id == id)
+    }
+}
+
+impl Action {
+    /// The names of the arguments that take a file.
+    pub fn file_arguments(&self) -> impl Iterator<Item = &str> {
+        self.input["properties"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, schema)| schema["format"] == "file")
+            .map(|(name, _)| name.as_str())
+    }
+}
+
+fn valid_id(id: &str) -> bool {
+    id.len() <= LONGEST_ID
+        && id.starts_with(|first: char| first.is_ascii_lowercase())
+        && id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_action(action: &Value) -> Result<Manifest, ManifestError> {
+        Manifest::parse(&json!({"version": 0, "actions": [action]}).to_string())
+    }
+
+    #[test]
+    fn a_missing_or_unknown_effect_counts_as_destroy() {
+        for effect in [json!(null), json!("harmless"), json!(3)] {
+            let action = json!({"id": "a", "title": "", "description": "", "effect": effect});
+            assert_eq!(
+                with_action(&action).unwrap().actions[0].effect,
+                Effect::Destroy
+            );
+        }
+        let action = json!({"id": "a", "title": "", "description": ""});
+        assert_eq!(
+            with_action(&action).unwrap().actions[0].effect,
+            Effect::Destroy
+        );
+    }
+
+    #[test]
+    fn an_id_outside_the_specification_is_refused() {
+        for id in ["", "1a", "-a", "A", "a_b", "a/b", &"a".repeat(41)] {
+            let action = json!({"id": id, "title": "", "description": ""});
+            assert!(with_action(&action).is_err(), "{id}");
+        }
+    }
+
+    #[test]
+    fn the_example_in_the_repository_is_valid() {
+        Manifest::parse(include_str!("../examples/org.example.Notes.json")).unwrap();
+    }
+}

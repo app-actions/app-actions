@@ -1,48 +1,98 @@
 # App Actions
 
 A draft specification that lets Linux desktop apps declare what they can do, so
-that launchers, scripts, voice assistants and AI agents can find and run those
-actions over D-Bus, with the person in control.
+that other programs can find and run those actions over D-Bus, with the person in
+control.
 
-**Status: v0 draft. Nothing here is stable and there is no implementation yet.**
-It is not a freedesktop.org specification.
+It is **not only for AI**. An app describes its actions once, and launchers such as
+Rofi or KRunner, scripts, keyboard shortcuts, voice assistants and AI agents can
+all use them.
 
-## Why
+**Status: v0 draft with a first reference broker. Nothing here is stable yet.** It
+is not a freedesktop.org specification.
 
-Today an app that wants to be automated opens a local HTTP port or ships its own
-command for each client to configure. Tools that need neither drive the app from
-outside, through screenshots and accessibility trees.
+## What it is for
 
-With App Actions:
+| Client | What it gains |
+|---|---|
+| Launchers: Rofi, KRunner, GNOME Shell | "Delete note" or "Start timer" next to the apps, with no plugin for each app |
+| Scripts and shortcuts | One way to call any app, with declared arguments and results |
+| Voice assistants | A list of what can be asked for, with titles in the person's language |
+| Automation | Steps that join several apps |
+| AI agents | One entry in their configuration, through a bridge for the [Model Context Protocol](https://modelcontextprotocol.io) |
 
-- an app describes its actions in a file and answers on the session bus;
-- one broker finds the apps, asks for permission and runs the actions;
-- each client talks only to the broker.
+The bridge for AI is one more client of the broker: the specification does not
+depend on it. Of these clients, only that bridge exists today; one for Rofi or
+KRunner is a good first contribution.
+
+## How it works
 
 ```
-AI agent ── stdio (MCP) ── bridge ─┐
-launcher ──────────────────────────┼── broker ──┬── notes app
-script ────────────────────────────┘   (D-Bus)  ├── music player
+Rofi, KRunner ─────────────────────┐
+script ────────────────────────────┼── broker ──┬── notes app
+AI agent ── stdio (MCP) ── bridge ─┘   (D-Bus)  ├── music player
                                                 └── …
 ```
 
-No open ports, one entry in an agent's configuration, and an app starts only
-when one of its actions runs. The
-[Model Context Protocol](https://modelcontextprotocol.io) is one client of the
-broker, not part of the specification.
+- An app lists its actions in a file and answers on the session bus. It needs no
+  open port, and starts only when one of its actions runs.
+- The broker finds the apps, asks for permission and runs the actions.
+- Every app is off until the person allows it. The broker asks before an action
+  that may destroy something and before it hands over a file.
+
+## Try it
+
+With [Nix](https://nixos.org), or with Cargo 1.89 or later and `dbus-daemon` for
+the tests:
+
+```sh
+nix develop
+cargo test                                    # on a private bus
+cargo run --bin app-actions-broker            # asks for permission in this terminal
+```
+
+In another terminal:
+
+```sh
+app-actions-broker list                       # the installed apps with actions
+app-actions-broker allow org.example.Notes
+busctl --user call io.github.app_actions.Broker /io/github/app_actions/Broker \
+  io.github.app_actions.Broker1 Search 'sa{sv}' note 0
+```
+
+An AI agent starts `app-actions-mcp`, with no arguments, as an MCP server on stdin
+and stdout. It gets three tools whatever the number of apps: `search_actions`,
+`describe_action` and `run_action`.
+
+## Add actions to an app
+
+Install a manifest, a D-Bus service file and one more key in the desktop entry, and
+serve `io.github.app_actions.Provider1`. [`examples/`](examples) has all of them for
+a notes app, with its code in [`notes.rs`](examples/notes.rs).
 
 ## Contents
 
 - [`SPEC.md`](SPEC.md): the specification
 - [`interfaces/`](interfaces): D-Bus introspection XML
-- [`examples/`](examples): the files an app installs
+- [`src/`](src): the reference broker and the MCP bridge
+- [`examples/`](examples): an app that offers actions
+
+## What the broker does not do yet
+
+- It asks on its terminal, not in a window, and cannot remember an answer.
+- It recognizes the sandbox of Flatpak, not that of Snap.
+- It does not put the person's default app first when two match equally.
+- It does not watch for installed or removed apps: `ActionsChanged` follows only
+  `ManifestChanged`. Each search does read the files again.
+- It always gives titles in the language of the manifest, never a translation.
+- The MCP bridge does not hand over the files an action returns.
 
 ## Before v1
 
-- [ ] Reference broker, with a stdio bridge for MCP
-- [ ] A simple app and a demanding one (long tasks, files, destructive actions)
+- [x] Reference broker, with a stdio bridge for MCP
+- [ ] A client that does not use MCP, such as Rofi or KRunner
+- [ ] Two real apps: a simple one and a demanding one
 - [ ] An app by other authors, in GTK or Qt and not in Rust
-- [ ] A client that does not use MCP
 - [ ] The broker running on GNOME and on KDE Plasma
 - [ ] A Flatpak app working from end to end
 

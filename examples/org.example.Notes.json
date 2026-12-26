@@ -9,8 +9,14 @@
       "effect": "read",
       "input": {
         "type": "object",
-        "properties": { "query": { "type": "string" } },
-        "required": ["query"],
+        "properties": {
+          "query": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
         "additionalProperties": false
       }
     },
@@ -22,10 +28,44 @@
       "effect": "destroy",
       "input": {
         "type": "object",
-        "properties": { "id": { "type": "string", "description": "The id that search-notes returns." } },
-        "required": ["id"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The id that search-notes returns."
+          }
+        },
+        "required": [
+          "id"
+        ],
         "additionalProperties": false
       }
+    },
+    {
+      "id": "import-note",
+      "title": "Import Note",
+      "title[es]": "Importar nota",
+      "description": "Adds a note with the text of a UTF-8 file of at most 1 MiB.",
+      "effect": "change",
+      "input": {
+        "type": "object",
+        "properties": {
+          "file": {
+            "type": "string",
+            "format": "file"
+          }
+        },
+        "required": [
+          "file"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "check-notes",
+      "title": "Check Notes",
+      "title[es]": "Revisar notas",
+      "description": "Reads every note to find damaged ones. Takes about a second and reports progress.",
+      "effect": "read"
     }
   ]
 }

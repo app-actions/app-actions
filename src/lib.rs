@@ -1,0 +1,151 @@
+//! Types of the App Actions draft shared by the broker, its clients and providers.
+
+pub mod manifest;
+
+use serde_json::Value;
+use zbus::fdo::DBusProxy;
+use zbus::message::Header;
+use zbus::names::{BusName, WellKnownName};
+use zbus::{Connection, DBusError, DeserializeDict, OwnedFd, SerializeDict, Type};
+
+pub const BROKER_NAME: &str = "io.github.app_actions.Broker";
+pub const BROKER_PATH: &str = "/io/github/app_actions/Broker";
+pub const PROVIDER_INTERFACE: &str = "io.github.app_actions.Provider1";
+
+/// Name, media type and read-only descriptor.
+pub type PassedFile = (String, String, OwnedFd);
+
+#[derive(Debug, DBusError)]
+#[zbus(prefix = "io.github.app_actions.Error")]
+pub enum Error {
+    #[zbus(error)]
+    ZBus(zbus::Error),
+    NotFound(String),
+    InvalidArguments(String),
+    Denied(String),
+    Cancelled(String),
+    Failed(String),
+}
+
+#[derive(Debug, Default, SerializeDict, DeserializeDict, Type)]
+#[zbus(signature = "a{sv}", rename_all = "kebab-case")]
+pub struct InvokeOptions {
+    pub client_name: Option<String>,
+    pub files: Option<Vec<PassedFile>>,
+}
+
+#[derive(Debug, Default, SerializeDict, DeserializeDict, Type)]
+#[zbus(signature = "a{sv}", rename_all = "kebab-case")]
+pub struct Outcome {
+    pub text: Option<String>,
+    pub data: Option<String>,
+    pub files: Option<Vec<PassedFile>>,
+}
+
+#[derive(Debug, Default, SerializeDict, DeserializeDict, Type)]
+#[zbus(signature = "a{sv}", rename_all = "kebab-case")]
+pub struct SearchOptions {
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, SerializeDict, DeserializeDict, Type)]
+#[zbus(signature = "a{sv}", rename_all = "kebab-case")]
+pub struct Match {
+    pub app: String,
+    pub app_name: String,
+    pub action: String,
+    pub title: String,
+    pub effect: String,
+}
+
+#[derive(Debug, SerializeDict, DeserializeDict, Type)]
+#[zbus(signature = "a{sv}", rename_all = "kebab-case")]
+pub struct Description {
+    pub app: String,
+    pub app_name: String,
+    pub action: String,
+    pub title: String,
+    pub effect: String,
+    pub description: String,
+    pub input: String,
+    pub output: Option<String>,
+}
+
+#[zbus::proxy(interface = "io.github.app_actions.Provider1")]
+pub trait Provider1 {
+    fn get_manifest(&self) -> Result<String, Error>;
+    fn invoke(
+        &self,
+        invocation: &str,
+        action: &str,
+        arguments: &str,
+        options: InvokeOptions,
+    ) -> Result<Outcome, Error>;
+    fn cancel(&self, invocation: &str) -> Result<(), Error>;
+}
+
+#[zbus::proxy(
+    interface = "io.github.app_actions.Broker1",
+    default_service = "io.github.app_actions.Broker",
+    default_path = "/io/github/app_actions/Broker"
+)]
+pub trait Broker1 {
+    fn search(&self, query: &str, options: SearchOptions) -> Result<Vec<Match>, Error>;
+    fn describe(&self, app: &str, action: &str) -> Result<Description, Error>;
+    fn invoke(
+        &self,
+        invocation: &str,
+        app: &str,
+        action: &str,
+        arguments: &str,
+        options: InvokeOptions,
+    ) -> Result<Outcome, Error>;
+    fn cancel(&self, invocation: &str) -> Result<(), Error>;
+    #[zbus(signal)]
+    fn progress(&self, invocation: String, fraction: f64, message: String) -> zbus::Result<()>;
+    #[zbus(signal)]
+    fn actions_changed(&self) -> zbus::Result<()>;
+}
+
+/// The object path a provider serves, made from its app ID as for `DBusActivatable`.
+#[must_use]
+pub fn provider_path(app_id: &str) -> String {
+    format!("/{}", app_id.replace('.', "/").replace('-', "_"))
+}
+
+/// Parses the `arguments` of an `Invoke`; an empty string stands for no arguments.
+///
+/// # Errors
+///
+/// `InvalidArguments` when they are not a JSON object.
+pub fn parse_arguments(arguments: &str) -> Result<Value, Error> {
+    if arguments.trim().is_empty() {
+        return Ok(Value::Object(serde_json::Map::new()));
+    }
+    match serde_json::from_str(arguments) {
+        Ok(object @ Value::Object(_)) => Ok(object),
+        Ok(_) => Err(Error::InvalidArguments(
+            "the arguments are not a JSON object".to_owned(),
+        )),
+        Err(error) => Err(Error::InvalidArguments(error.to_string())),
+    }
+}
+
+/// The check every provider makes before it answers: only the broker may call it.
+///
+/// # Errors
+///
+/// `Denied` when the sender does not own the broker's name, or when nobody does.
+pub async fn require_broker(connection: &Connection, header: &Header<'_>) -> Result<(), Error> {
+    let broker = WellKnownName::from_static_str(BROKER_NAME)?;
+    let owner = DBusProxy::new(connection)
+        .await?
+        .get_name_owner(BusName::from(broker))
+        .await;
+    match (owner, header.sender()) {
+        (Ok(owner), Some(sender)) if owner.as_str() == sender.as_str() => Ok(()),
+        _ => Err(Error::Denied(
+            "only the App Actions broker may call this app".to_owned(),
+        )),
+    }
+}
