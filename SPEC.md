@@ -254,6 +254,20 @@ language model, does not have to load every schema of every app.
 - The broker MUST ask before a `destroy` action, showing the client, the app, the
   action's title and its arguments. A question MAY shorten what is too long to fit,
   if it says so.
+- What the person chooses SHOULD be kept where the settings of the desktop can show and
+  change it: in the
+  [permission store](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.impl.portal.PermissionStore.html)
+  of the portals, in the table `app-actions`:
+
+  | Entry | Application | Permissions |
+  |---|---|---|
+  | `offer` | App ID | `yes`: allowed. `no`: refused or turned off |
+  | `<app-id>/<action-id>` | The client, as the broker names it | `yes`: not asked again |
+
+  The broker MUST follow a change by another program from the next call on.
+- A system MAY allow apps from the start, with one app ID in each line of
+  `app-actions/allowed` in a directory of `$XDG_CONFIG_DIRS`. What the person chooses
+  MUST win over it.
 - The person MAY choose not to be asked again. That answer MUST count only for the
   same action from the same client, and the person MUST be able to take it back.
 - The broker MUST also ask before it hands a file to an app, whatever the

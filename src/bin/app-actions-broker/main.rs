@@ -3,9 +3,9 @@
 
 mod broker;
 mod consent;
+mod permissions;
 mod portal;
 mod registry;
-mod remembered;
 mod running;
 
 use std::error::Error;
@@ -28,42 +28,50 @@ const USAGE: &str =
     "usage: app-actions-broker [--terminal | list | allow <app-id> | disallow <app-id>]";
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let registry = Registry::from_environment()?;
+    let registry = Registry::from_environment();
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
     match arguments[..] {
         [] => serve(registry, false),
         ["--terminal"] => serve(registry, true),
-        ["list"] => {
-            let (allowed, refused) = (registry.allowed()?, registry.refused()?);
-            for app in registry.all() {
-                let state = if allowed.contains(&app.id) {
-                    "allowed"
-                } else if refused.contains(&app.id) {
-                    "refused"
-                } else {
-                    "off"
-                };
-                println!("{state}\t{}\t{}", app.id, app.name);
-            }
-            Ok(())
-        }
+        ["list"] => list(&registry),
         ["allow", app] if registry.find(app).is_none() => {
             Err(format!("no installed app “{app}” offers actions").into())
         }
-        ["allow", app] => Ok(registry.set_allowed(app, true)?),
-        ["disallow", app] => {
-            registry.set_allowed(app, false)?;
-            forget(app)
-        }
+        ["allow", app] => choose(&registry, app, true),
+        ["disallow", app] => choose(&registry, app, false),
         _ => Err(USAGE.into()),
     }
 }
 
 #[tokio::main]
-async fn forget(app: &str) -> Result<(), Box<dyn Error>> {
+async fn list(registry: &Registry) -> Result<(), Box<dyn Error>> {
     let connection = Connection::session().await?;
-    Ok(remembered::forget(&connection, app).await?)
+    let choices = registry.permissions.read(&connection).await?;
+    for app in registry.all() {
+        let state = if choices.allows(&app.id) {
+            "allowed"
+        } else if choices.refuses(&app.id) {
+            "refused"
+        } else {
+            "off"
+        };
+        println!("{state}\t{}\t{}", app.id, app.name);
+    }
+    Ok(())
+}
+
+#[tokio::main]
+async fn choose(registry: &Registry, app: &str, allow: bool) -> Result<(), Box<dyn Error>> {
+    let connection = Connection::session().await?;
+    let choosing = registry.permissions.choose(&connection, app, allow);
+    if !choosing.await? {
+        return Err("there is no permission store in this session, so nothing was saved".into());
+    }
+    if !allow {
+        permissions::forget(&connection, app).await?;
+    }
+    Ok(())
 }
 
 #[tokio::main]

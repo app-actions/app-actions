@@ -1,10 +1,10 @@
 //! The apps that offer actions and which of them the person allows.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
-use std::{fs, io};
 
 use app_actions::locale::Locale;
 use app_actions::manifest::{Action, Manifest};
@@ -12,6 +12,8 @@ use app_actions::{Error, PROVIDER_INTERFACE, Provider1Proxy, provider_path};
 use zbus::Connection;
 use zbus::fdo::DBusProxy;
 use zbus::names::{BusName, OwnedUniqueName, WellKnownName};
+
+use crate::permissions::{Choices, Permissions};
 
 const MANIFEST_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -39,26 +41,20 @@ struct Asked {
 #[derive(Debug)]
 pub(crate) struct Registry {
     pub(crate) locale: Locale,
+    pub(crate) permissions: Permissions,
     data_dirs: Vec<PathBuf>,
-    allowed_file: PathBuf,
-    /// The apps the person said no to or turned off.
-    refused_file: PathBuf,
     asked: Mutex<HashMap<String, Asked>>,
 }
 
 impl Registry {
-    pub(crate) fn from_environment() -> io::Result<Self> {
+    pub(crate) fn from_environment() -> Self {
         let base = xdg::BaseDirectories::new();
-        let config = base
-            .config_home
-            .ok_or_else(|| io::Error::other("neither XDG_CONFIG_HOME nor HOME is set"))?;
-        Ok(Self {
+        Self {
             locale: Locale::from_environment(),
             data_dirs: base.data_home.into_iter().chain(base.data_dirs).collect(),
-            allowed_file: config.join("app-actions/allowed"),
-            refused_file: config.join("app-actions/refused"),
+            permissions: Permissions::new(base.config_dirs),
             asked: Mutex::default(),
-        })
+        }
     }
 
     pub(crate) fn find(&self, app_id: &str) -> Option<App> {
@@ -85,40 +81,24 @@ impl Registry {
         ids.iter().filter_map(|id| self.find(id)).collect()
     }
 
-    pub(crate) fn allowed(&self) -> io::Result<BTreeSet<String>> {
-        listed(&self.allowed_file)
-    }
-
-    pub(crate) fn refused(&self) -> io::Result<BTreeSet<String>> {
-        listed(&self.refused_file)
-    }
-
-    /// Keeps what the person chose, yes or no.
-    pub(crate) fn set_allowed(&self, app_id: &str, allow: bool) -> io::Result<()> {
-        for (file, listed_there) in [(&self.allowed_file, allow), (&self.refused_file, !allow)] {
-            let mut apps = listed(file)?;
-            let changed = if listed_there {
-                apps.insert(app_id.to_owned())
-            } else {
-                apps.remove(app_id)
-            };
-            if changed {
-                write_list(file, apps)?;
-            }
-        }
-        Ok(())
-    }
-
     /// The app and whether the person allows it.
-    pub(crate) fn installed(&self, app_id: &str) -> Result<(App, bool), Error> {
+    pub(crate) async fn installed(
+        &self,
+        connection: &Connection,
+        app_id: &str,
+    ) -> Result<(App, bool), Error> {
         let app = self
             .find(app_id)
             .ok_or_else(|| Error::NotFound(format!("no app “{app_id}” offers actions")))?;
-        let allowed = self
-            .allowed()
-            .map_err(|error| Error::Failed(format!("the permissions cannot be read: {error}")))?;
-        let allowed = allowed.contains(app_id);
+        let allowed = self.choices(connection).await?.allows(app_id);
         Ok((app, allowed))
+    }
+
+    pub(crate) async fn choices(&self, connection: &Connection) -> Result<Choices, Error> {
+        self.permissions
+            .read(connection)
+            .await
+            .map_err(|error| Error::Failed(format!("the permissions cannot be read: {error}")))
     }
 
     /// The manifest the app installs, read without starting it.
@@ -212,24 +192,6 @@ impl Registry {
     fn asked(&self) -> std::sync::MutexGuard<'_, HashMap<String, Asked>> {
         self.asked.lock().unwrap_or_else(PoisonError::into_inner)
     }
-}
-
-fn listed(file: &Path) -> io::Result<BTreeSet<String>> {
-    match fs::read_to_string(file) {
-        Ok(text) => Ok(text.lines().map(str::to_owned).collect()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(BTreeSet::new()),
-        Err(error) => Err(error),
-    }
-}
-
-fn write_list(file: &Path, apps: BTreeSet<String>) -> io::Result<()> {
-    if let Some(dir) = file.parent() {
-        fs::create_dir_all(dir)?;
-    }
-    let text: String = apps.into_iter().map(|app| app + "\n").collect();
-    let written = file.with_extension("new");
-    fs::write(&written, text)?;
-    fs::rename(written, file)
 }
 
 fn parsed(app: &App, text: &str) -> Result<Arc<Manifest>, Error> {

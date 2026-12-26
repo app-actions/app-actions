@@ -75,6 +75,12 @@ impl Session {
     }
 
     fn start_in(locale: &str, manifest_installed: bool, options: &[&str]) -> Self {
+        let session = Self::without_store(locale, manifest_installed, options);
+        session.start_store();
+        session
+    }
+
+    fn without_store(locale: &str, manifest_installed: bool, options: &[&str]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
         for folder in ["applications", "app-actions", "services"] {
@@ -165,13 +171,48 @@ impl Session {
         command
     }
 
+    /// Ends with the bus.
+    fn start_store(&self) {
+        let (address, (ready, started)) = (self.address.clone(), mpsc::channel());
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let store = zbus::connection::Builder::address(address.as_str())
+                    .build()
+                    .await
+                    .unwrap();
+                let calls = MessageStream::from(&store);
+                store
+                    .request_name("org.freedesktop.impl.portal.PermissionStore")
+                    .await
+                    .unwrap();
+                ready.send(()).unwrap();
+                keep_permissions(&store, calls).await;
+            });
+        });
+        started.recv_timeout(PATIENCE).unwrap();
+    }
+
+    /// As a system does that allows an app from the start.
+    fn allow_by_default(&self) {
+        let folder = self.dir.path().join("none/app-actions");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("allowed"), format!("{NOTES}\n")).unwrap();
+    }
+
     fn set_allowed(&self, change: &str) {
+        assert!(self.saves(change));
+    }
+
+    fn saves(&self, change: &str) -> bool {
         let program = env!("CARGO_BIN_EXE_app-actions-broker");
         let done = Self::command(self.dir.path(), &self.address, program)
             .args([change, NOTES])
-            .status()
-            .unwrap();
-        assert!(done.success());
+            .status();
+        done.unwrap().success()
     }
 
     async fn connect(&self) -> Connection {
@@ -330,6 +371,30 @@ async fn a_search_asks_once_to_allow_an_app_that_fits() {
     assert!(look_for(&client, "import").await > 0);
     session.set_allowed("disallow");
     assert_eq!(look_for(&client, "import").await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_person_chooses_wins_over_what_the_system_allows() {
+    let session = Session::start(true);
+    let client = session.client().await;
+    assert_eq!(look_for(&client, "").await, 0);
+    session.allow_by_default();
+    assert_eq!(look_for(&client, "").await, 5);
+    session.set_allowed("disallow");
+    assert_eq!(look_for(&client, "import").await, 0);
+    session.set_allowed("allow");
+    assert_eq!(look_for(&client, "").await, 5);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_store_an_answer_lasts_as_long_as_the_broker() {
+    let mut session = Session::without_store("C", true, &["--terminal"]);
+    assert!(!session.saves("allow"));
+    let client = session.client().await;
+    let search = looking_for(&client, "import");
+    session.answer("y");
+    assert!(search.await.unwrap() > 0);
+    assert_eq!(look_for(&client, "").await, 5);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1086,9 +1151,8 @@ struct Results {
 }
 
 /// Stands in for the permission store of the desktop.
-async fn keep_permissions(connection: Connection) {
+async fn keep_permissions(connection: &Connection, mut messages: MessageStream) {
     let mut kept: HashMap<(String, String), Vec<String>> = HashMap::new();
-    let mut messages = MessageStream::from(&connection);
     while let Some(Ok(call)) = messages.next().await {
         let (header, body) = (call.header(), call.body());
         match header.member().map(MemberName::as_str) {
@@ -1102,6 +1166,19 @@ async fn keep_permissions(connection: Connection) {
                         .reply_error(&header, error, &"none")
                         .await
                         .unwrap();
+                }
+            }
+            Some("Lookup") => {
+                let (_, wanted): (String, String) = body.deserialize().unwrap();
+                let of_id = kept.iter().filter(|((id, _), _)| *id == wanted);
+                let apps: HashMap<_, _> = of_id.map(|((_, app), found)| (app, found)).collect();
+                if apps.is_empty() {
+                    let error = "org.freedesktop.portal.Error.NotFound";
+                    let answer = connection.reply_error(&header, error, &"none");
+                    answer.await.unwrap();
+                } else {
+                    let answer = (apps, zbus::zvariant::Variant::from(0_u8));
+                    connection.reply(&header, &answer).await.unwrap();
                 }
             }
             Some("SetPermission") => {
@@ -1168,8 +1245,8 @@ fn deletion(client: &Broker1Proxy<'static>) -> tokio::task::JoinHandle<Result<St
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dialog_of_the_desktop_asks_and_its_answer_can_be_remembered() {
-    let session = Session::start_in("C", true, &[]);
-    session.set_allowed("allow");
+    let session = Session::without_store("C", true, &[]);
+    session.allow_by_default();
     let client = session.client().await;
     let refused = deletion(&client).await.unwrap();
     assert!(matches!(refused, Err(Error::Denied(_))), "{refused:?}");
@@ -1185,12 +1262,7 @@ async fn a_dialog_of_the_desktop_asks_and_its_answer_can_be_remembered() {
     assert!(body.contains("id: \"0\""), "{body}");
     assert!(!options.contains_key("choices"));
 
-    let store = session.connect().await;
-    store
-        .request_name("org.freedesktop.impl.portal.PermissionStore")
-        .await
-        .unwrap();
-    tokio::spawn(keep_permissions(store));
+    session.start_store();
     let dialog = deletion(&client);
     let always = Results {
         choices: Some(vec![("remember", "true")]),

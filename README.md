@@ -76,6 +76,11 @@ sees the app only if you say yes, and after a no its searches do not ask again.
 `app-actions-broker disallow` turns the app off in the same way and forgets what you chose
 not to be asked again.
 
+The answers are in the permission store of the desktop's portals, in the table
+`app-actions`, so a settings app can show and change them. Without that store, the
+broker forgets them when it ends. A system can allow apps from the start in
+`/etc/xdg/app-actions/allowed`, one app ID in each line; what you choose wins.
+
 The broker asks in the permission dialog of the desktop's portals: GTK, GNOME, KDE and
 COSMIC have one, and `portals.conf` chooses which. Where there is none it asks on its
 terminal, and without a terminal it refuses. With
@@ -88,7 +93,10 @@ On NixOS, the module of the flake installs everything:
 ```nix
 # with inputs.app-actions.url = "github:app-actions/app-actions";
 imports = [ inputs.app-actions.nixosModules.default ];
-programs.app-actions.enable = true;
+programs.app-actions = {
+  enable = true;
+  allowed = [ "org.example.Notes" ];   # optional: allowed until you choose otherwise
+};
 ```
 
 An AI agent starts `app-actions-mcp`, with no arguments, as an MCP server on stdin

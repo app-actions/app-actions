@@ -25,8 +25,8 @@ use zbus::object_server::SignalEmitter;
 use zbus::{Connection, interface};
 
 use crate::consent::{About, Answer, Consent, Question};
+use crate::permissions::{Choices, Memory, Remembered};
 use crate::registry::{App, Registry};
-use crate::remembered::{Memory, Remembered};
 use crate::running::{Running, Started};
 
 /// How often a cancellation is repeated to an app that does not know the invocation yet.
@@ -70,16 +70,20 @@ impl Broker {
         let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
         let shows_all = options.not_allowed == Some(true);
         let may_ask = !shows_all && options.ask == Some(true);
+        let choices = self.registry.choices(connection).await?;
         let mut found = self
-            .find(connection, &words, &options, shows_all || may_ask)
-            .await?;
+            .find(connection, &words, &options, &choices, shows_all || may_ask)
+            .await;
         if may_ask {
-            if let Some(offer) = self.worth_offering(&found)?
+            if let Some(offer) = Self::worth_offering(&choices, &found)
                 && self
                     .offer(connection, &header, &caller, query, &options, offer)
                     .await?
             {
-                found = self.find(connection, &words, &options, false).await?;
+                let choices = self.registry.choices(connection).await?;
+                found = self
+                    .find(connection, &words, &options, &choices, false)
+                    .await;
             }
             found.retain(|found| found.action.allowed);
         }
@@ -102,7 +106,7 @@ impl Broker {
         action: &str,
     ) -> Result<Description, Error> {
         Caller::admit(connection, &header).await?;
-        let (app, allowed) = self.registry.installed(app)?;
+        let (app, allowed) = self.registry.installed(connection, app).await?;
         if !allowed {
             return Err(not_allowed(&app));
         }
@@ -222,7 +226,7 @@ impl Broker {
         request: &Request<'_>,
         started: &Started,
     ) -> Result<Provider1Proxy<'static>, Error> {
-        let app = self.allowed_app(caller, request).await?;
+        let app = self.allowed_app(connection, caller, request).await?;
         let manifest = self.registry.manifest(connection, &app).await?;
         let action = manifest
             .action(request.action)
@@ -254,15 +258,12 @@ impl Broker {
         connection: &Connection,
         words: &[String],
         options: &SearchOptions,
+        choices: &Choices,
         not_allowed_too: bool,
-    ) -> Result<Vec<Found>, Error> {
-        let allowed = self
-            .registry
-            .allowed()
-            .map_err(|error| unreadable(&error))?;
+    ) -> Vec<Found> {
         let mut manifests = JoinSet::new();
         for app in self.registry.all() {
-            let allowed = allowed.contains(&app.id);
+            let allowed = choices.allows(&app.id);
             if !allowed && !not_allowed_too {
                 continue;
             }
@@ -295,16 +296,12 @@ impl Broker {
                 (&a.action.app, &a.action.action).cmp(&(&b.action.app, &b.action.action))
             })
         });
-        Ok(found)
+        found
     }
 
     /// The action of an app the person has not decided on, when it fits better than every
     /// allowed one.
-    fn worth_offering<'a>(&self, found: &'a [Found]) -> Result<Option<&'a Match>, Error> {
-        let refused = self
-            .registry
-            .refused()
-            .map_err(|error| unreadable(&error))?;
+    fn worth_offering<'a>(choices: &Choices, found: &'a [Found]) -> Option<&'a Match> {
         let best_allowed = found
             .iter()
             .filter(|found| found.action.allowed)
@@ -316,12 +313,12 @@ impl Broker {
             if !candidate.action.allowed
                 && candidate.relevance.in_title
                 && candidate.relevance.fit > offer.map_or(best_allowed, |best| best.relevance.fit)
-                && !refused.contains(&candidate.action.app)
+                && !choices.refuses(&candidate.action.app)
             {
                 offer = Some(candidate);
             }
         }
-        Ok(offer.map(|found| &found.action))
+        offer.map(|found| &found.action)
     }
 
     /// Asks whether to allow the app of `offer`, and keeps the answer. Says whether it is
@@ -339,15 +336,9 @@ impl Broker {
         let asked = async {
             let _turn = self.offering.lock().await;
             // Another search may have asked the same while this one waited.
-            if self.registry.installed(&offer.app)?.1 {
-                return Ok(true);
-            }
-            let refused = self
-                .registry
-                .refused()
-                .map_err(|error| unreadable(&error))?;
-            if refused.contains(&offer.app) {
-                return Ok(false);
+            let choices = self.registry.choices(connection).await?;
+            if choices.allows(&offer.app) || choices.refuses(&offer.app) {
+                return Ok(choices.allows(&offer.app));
             }
             let question = Question {
                 client: options.client_name.as_deref().unwrap_or(UNNAMED_CLIENT),
@@ -360,7 +351,7 @@ impl Broker {
                 },
             };
             let answer = self.consent.ask(&question, false).await;
-            self.decided(&offer.app, answer)
+            self.decided(connection, &offer.app, answer).await
         };
         tokio::select! {
             allowed = asked => allowed,
@@ -369,21 +360,39 @@ impl Broker {
     }
 
     /// Keeps the answer about an app. Says whether it is allowed now.
-    fn decided(&self, app: &str, answer: Answer) -> Result<bool, Error> {
+    async fn decided(
+        &self,
+        connection: &Connection,
+        app: &str,
+        answer: Answer,
+    ) -> Result<bool, Error> {
         let allowed = match answer {
             Answer::Unanswered => return Ok(false),
             Answer::No => false,
             Answer::Once | Answer::Always => true,
         };
-        self.registry
-            .set_allowed(app, allowed)
+        let saved = self
+            .registry
+            .permissions
+            .choose(connection, app, allowed)
+            .await
             .map_err(|error| Error::Failed(format!("the permission was not saved: {error}")))?;
+        if !saved {
+            eprintln!(
+                "there is no permission store: the answer about {app} lasts until the broker ends"
+            );
+        }
         Ok(allowed)
     }
 
     /// Asks whether to allow an app the first time a client uses it.
-    async fn allowed_app(&self, caller: &Caller, request: &Request<'_>) -> Result<App, Error> {
-        let (app, allowed) = self.registry.installed(request.app)?;
+    async fn allowed_app(
+        &self,
+        connection: &Connection,
+        caller: &Caller,
+        request: &Request<'_>,
+    ) -> Result<App, Error> {
+        let (app, allowed) = self.registry.installed(connection, request.app).await?;
         if allowed {
             return Ok(app);
         }
@@ -395,7 +404,7 @@ impl Broker {
             about: About::App,
         };
         let answer = self.consent.ask(&question, false).await;
-        if self.decided(&app.id, answer)? {
+        if self.decided(connection, &app.id, answer).await? {
             Ok(app)
         } else {
             Err(not_allowed(&app))
@@ -515,10 +524,6 @@ fn not_allowed(app: &App) -> Error {
         "the person has not allowed the actions of {}",
         app.name
     ))
-}
-
-fn unreadable(error: &io::Error) -> Error {
-    Error::Failed(format!("the permissions cannot be read: {error}"))
 }
 
 /// Ends when the caller leaves the bus.
