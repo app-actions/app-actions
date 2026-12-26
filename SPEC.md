@@ -148,6 +148,7 @@ Under `io.github.app_actions.Error`: `NotFound`, `InvalidArguments`, `Denied`,
 
 [`io.github.app_actions.Broker1`](interfaces/io.github.app_actions.Broker1.xml),
 on the bus name `io.github.app_actions.Broker` at `/io/github/app_actions/Broker`.
+A broker SHOULD install a D-Bus service file, so that the first client starts it.
 
 | Member | Signature |
 |---|---|
@@ -162,6 +163,14 @@ on the bus name `io.github.app_actions.Broker` at `/io/github/app_actions/Broker
   for allowed apps only, and `icon` (`s`) when the desktop entry has an `Icon`,
   with the same value. An empty query matches everything. The option `limit`
   (`u`) caps the answer.
+- Two more options, both `b` and false by default, let a client show actions with
+  a single call:
+  - `details` adds what `Describe` gives: `description`, `input` and `output`;
+  - `not-allowed` adds the actions of apps the person has not allowed yet, for a
+    client where the person chooses, such as a launcher. The broker MUST take them
+    only from installed manifests, without starting the app. A bridge to a
+    language model MUST NOT set it.
+- Each action also has `allowed` (`b`), whether its app is allowed.
 - `Search` MUST return the most relevant actions first; how it ranks them is up
   to the broker.
 - `app-name` and `title` are in the person's language: the broker picks the
@@ -183,13 +192,21 @@ language model, does not have to load every schema of every app.
 
 ## 6. Permissions
 
-- An app MUST be off until the person allows it.
+- An app MUST be off until the person allows it. When a client invokes an action
+  of an app that is off, the broker MAY ask whether to allow the app, showing the
+  client and the app, and MUST refuse with `Error.Denied` otherwise.
 - The broker MUST ask before a `destroy` action, showing the client, the app, the
-  action's title and its arguments. The person MAY choose not to be asked again.
+  action's title and its arguments. A question MAY shorten what is too long to fit,
+  if it says so.
+- The person MAY choose not to be asked again. That answer MUST count only for the
+  same action from the same client, and the person MUST be able to take it back.
 - The broker MUST also ask before it hands a file to an app, whatever the
   `effect`, and show the file's path as the system reports it for the descriptor,
-  not only the name the client gave.
+  not only the name the client gave. This answer MUST NOT be remembered.
 - A question that is closed or cannot be shown counts as a refusal.
+- How the broker asks is up to it. On a desktop with portals it can use the dialog
+  of `org.freedesktop.impl.portal.Access`. Text that comes from the client or the
+  app MUST NOT reach a dialog as markup or as a format string.
 - The broker MUST refuse clients in a sandbox. v0 defines no permission for them.
 - A client that runs actions for other programs over D-Bus, as one for a launcher
   may do, MUST refuse callers in a sandbox too. The broker sees only that client,

@@ -17,8 +17,9 @@ use app_actions::{
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use zbus::names::MemberName;
 use zbus::zvariant::OwnedVariant;
-use zbus::{Connection, MessageStream};
+use zbus::{Connection, MessageStream, OwnedObjectPath};
 
 const NOTES: &str = "org.example.Notes";
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -69,10 +70,10 @@ fn wait_for(lines: &mpsc::Receiver<String>, text: &str) -> String {
 
 impl Session {
     fn start(manifest_installed: bool) -> Self {
-        Self::start_in("C", manifest_installed)
+        Self::start_in("C", manifest_installed, &["--terminal"])
     }
 
-    fn start_in(locale: &str, manifest_installed: bool) -> Self {
+    fn start_in(locale: &str, manifest_installed: bool, options: &[&str]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
         for folder in ["applications", "app-actions", "services"] {
@@ -126,7 +127,9 @@ impl Session {
             &address,
             env!("CARGO_BIN_EXE_app-actions-broker"),
         )
+        .args(options)
         .env("LC_ALL", locale)
+        .env("XDG_CURRENT_DESKTOP", "test")
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -149,7 +152,8 @@ impl Session {
             .env("DBUS_SESSION_BUS_ADDRESS", address)
             .env("XDG_DATA_HOME", dir.join("data"))
             .env("XDG_DATA_DIRS", dir.join("none"))
-            .env("XDG_CONFIG_HOME", dir.join("config"));
+            .env("XDG_CONFIG_HOME", dir.join("config"))
+            .env("XDG_CONFIG_DIRS", dir.join("none"));
         command
     }
 
@@ -215,18 +219,42 @@ async fn invoke(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_app_is_off_until_the_person_allows_it() {
-    let session = Session::start(true);
+    let mut session = Session::start(true);
     let client = session.client().await;
     let found = client.search("", SearchOptions::default()).await.unwrap();
     assert!(found.is_empty());
-    let refused = invoke(&client, "search-notes", json!({"query": ""})).await;
+    let options = SearchOptions {
+        not_allowed: Some(true),
+        details: Some(true),
+        limit: None,
+    };
+    let found = client.search("delete", options).await.unwrap();
+    assert!(!found[0].allowed);
+    assert!(found[0].input.as_ref().unwrap().contains("search-notes"));
+    let refused = client.describe(NOTES, "search-notes").await;
     assert!(matches!(refused, Err(Error::Denied(_))), "{refused:?}");
 
-    session.set_allowed("allow");
+    for (answer, allowed) in [("n", false), ("y", true)] {
+        let caller = client.clone();
+        let search =
+            tokio::spawn(
+                async move { invoke(&caller, "search-notes", json!({"query": ""})).await },
+            );
+        let question = session.answer(answer);
+        assert!(question.contains("not allowed yet"), "{question}");
+        let outcome = search.await.unwrap();
+        assert_eq!(outcome.is_ok(), allowed, "{outcome:?}");
+    }
     let found = client.search("", SearchOptions::default()).await.unwrap();
     assert_eq!(found.len(), 4);
     let found = client
-        .search("delete a note", SearchOptions { limit: Some(1) })
+        .search(
+            "delete a note",
+            SearchOptions {
+                limit: Some(1),
+                ..SearchOptions::default()
+            },
+        )
         .await
         .unwrap();
     assert_eq!(found.len(), 1);
@@ -575,8 +603,14 @@ async fn krunner_offers_and_runs_actions_and_a_notification_tells_the_result() {
     tokio::spawn(show_notifications(desktop, sender));
     let runner = RunnerProxy::new(&connection).await.unwrap();
 
-    assert_eq!(offered(&runner, "check notes").await, "");
-    session.set_allowed("allow");
+    let rows = runner.rows("check notes").await.unwrap();
+    let (caller, id) = (runner.clone(), rows[0].0.clone());
+    let first = tokio::spawn(async move { caller.run(&id, "").await });
+    let question = session.answer("y");
+    assert!(question.contains("not allowed yet"), "{question}");
+    first.await.unwrap().unwrap();
+    let (summary, _) = notified.recv_timeout(PATIENCE).unwrap();
+    assert_eq!(summary, "Check Notes");
     assert_eq!(offered(&runner, "search notes").await, "");
     assert_eq!(offered(&runner, "import note a.txt").await, "");
     assert_eq!(offered(&runner, "check").await, "Check Notes");
@@ -608,11 +642,14 @@ async fn krunner_offers_and_runs_actions_and_a_notification_tells_the_result() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn titles_are_in_the_language_of_the_person() {
-    let mut session = Session::start_in("es_MX.UTF-8", true);
+    let mut session = Session::start_in("es_MX.UTF-8", true, &["--terminal"]);
     session.set_allowed("allow");
     let client = session.client().await;
     for query in ["eliminar", "delete"] {
-        let options = SearchOptions { limit: Some(1) };
+        let options = SearchOptions {
+            limit: Some(1),
+            ..SearchOptions::default()
+        };
         let found = client.search(query, options).await.unwrap();
         assert_eq!(found[0].title, "Eliminar nota", "{query}");
         assert_eq!(found[0].app_name, "Notas");
@@ -705,4 +742,161 @@ async fn the_activation_token_of_krunner_reaches_the_app_once() {
     }
     runner.kill().unwrap();
     runner.wait().unwrap();
+}
+
+type Dialog = (
+    OwnedObjectPath,
+    String,
+    String,
+    String,
+    String,
+    String,
+    HashMap<String, OwnedVariant>,
+);
+
+const GRANTED: u32 = 0;
+const REFUSED: u32 = 1;
+
+#[derive(Default, zbus::SerializeDict, zbus::Type)]
+#[zbus(signature = "a{sv}")]
+struct Results {
+    choices: Option<Vec<(&'static str, &'static str)>>,
+}
+
+/// Stands in for the permission store of the desktop.
+async fn keep_permissions(connection: Connection) {
+    let mut kept: HashMap<(String, String), Vec<String>> = HashMap::new();
+    let mut messages = MessageStream::from(&connection);
+    while let Some(Ok(call)) = messages.next().await {
+        let (header, body) = (call.header(), call.body());
+        match header.member().map(MemberName::as_str) {
+            Some("GetPermission") => {
+                let (_, id, app): (String, String, String) = body.deserialize().unwrap();
+                if let Some(found) = kept.get(&(id, app)) {
+                    connection.reply(&header, found).await.unwrap();
+                } else {
+                    let error = "org.freedesktop.portal.Error.NotFound";
+                    connection
+                        .reply_error(&header, error, &"none")
+                        .await
+                        .unwrap();
+                }
+            }
+            Some("SetPermission") => {
+                let (_, _, id, app, permissions): (String, bool, String, String, Vec<String>) =
+                    body.deserialize().unwrap();
+                kept.insert((id, app), permissions);
+                connection.reply(&header, &()).await.unwrap();
+            }
+            Some("List") => {
+                let ids: Vec<&String> = kept.keys().map(|(id, _)| id).collect();
+                connection.reply(&header, &ids).await.unwrap();
+            }
+            Some("Delete") => {
+                let (_, gone): (String, String) = body.deserialize().unwrap();
+                kept.retain(|(id, _), _| *id != gone);
+                connection.reply(&header, &()).await.unwrap();
+            }
+            _ => {}
+        }
+    }
+}
+
+struct Desktop {
+    connection: Connection,
+    messages: MessageStream,
+}
+
+impl Desktop {
+    async fn start(session: &Session) -> Self {
+        let folder = session.dir.path().join("data/xdg-desktop-portal/portals");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(
+            folder.join("test.portal"),
+            "[portal]\nDBusName=org.example.Desktop\n\
+             Interfaces=org.freedesktop.impl.portal.Access;\nUseIn=test\n",
+        )
+        .unwrap();
+        let connection = session.connect().await;
+        let messages = MessageStream::from(&connection);
+        connection
+            .request_name("org.example.Desktop")
+            .await
+            .unwrap();
+        Self {
+            connection,
+            messages,
+        }
+    }
+
+    async fn answer(&mut self, response: u32, results: Results) -> Dialog {
+        let call = next_call(&mut self.messages, "AccessDialog").await;
+        self.connection
+            .reply(&call.header(), &(response, results))
+            .await
+            .unwrap();
+        call.body().deserialize().unwrap()
+    }
+}
+
+fn deletion(client: &Broker1Proxy<'static>) -> tokio::task::JoinHandle<Result<String, Error>> {
+    let client = client.clone();
+    tokio::spawn(async move { invoke(&client, "delete-note", json!({"id": "0"})).await })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dialog_of_the_desktop_asks_and_its_answer_can_be_remembered() {
+    let session = Session::start_in("C", true, &[]);
+    session.set_allowed("allow");
+    let client = session.client().await;
+    let refused = deletion(&client).await.unwrap();
+    assert!(matches!(refused, Err(Error::Denied(_))), "{refused:?}");
+
+    let mut desktop = Desktop::start(&session).await;
+    let dialog = deletion(&client);
+    let (_, app, _, title, subtitle, body, options) =
+        desktop.answer(REFUSED, Results::default()).await;
+    assert!(dialog.await.unwrap().is_err());
+    assert_eq!(app, NOTES);
+    assert!(!title.contains("Note"), "{title}");
+    assert!(subtitle.contains("“Delete Note” in Notes"), "{subtitle}");
+    assert!(body.contains("id: \"0\""), "{body}");
+    assert!(!options.contains_key("choices"));
+
+    let store = session.connect().await;
+    store
+        .request_name("org.freedesktop.impl.portal.PermissionStore")
+        .await
+        .unwrap();
+    tokio::spawn(keep_permissions(store));
+    let dialog = deletion(&client);
+    let always = Results {
+        choices: Some(vec![("remember", "true")]),
+    };
+    let (.., options) = desktop.answer(GRANTED, always).await;
+    assert!(options.contains_key("choices"));
+    dialog.await.unwrap().unwrap();
+    deletion(&client).await.unwrap().unwrap();
+
+    session.set_allowed("disallow");
+    session.set_allowed("allow");
+    let dialog = deletion(&client);
+    desktop.answer(REFUSED, Results::default()).await;
+    assert!(dialog.await.unwrap().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dialog_closes_when_its_client_cancels() {
+    let session = Session::start_in("C", true, &[]);
+    session.set_allowed("allow");
+    let mut desktop = Desktop::start(&session).await;
+    let client = session.client().await;
+    let dialog = deletion(&client);
+    let call = next_call(&mut desktop.messages, "AccessDialog").await;
+    let shown: Dialog = call.body().deserialize().unwrap();
+    client.cancel("1").await.unwrap();
+    let close = next_call(&mut desktop.messages, "Close").await;
+    assert_eq!(close.header().path().unwrap().as_str(), shown.0.as_str());
+    let outcome = dialog.await.unwrap();
+    assert!(matches!(outcome, Err(Error::Cancelled(_))), "{outcome:?}");
 }

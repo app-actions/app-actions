@@ -10,7 +10,6 @@ use app_actions::{
     process_outside_sandbox,
 };
 use futures_util::StreamExt;
-use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use zbus::message::Header;
@@ -108,22 +107,22 @@ impl Runner {
         if query.trim().is_empty() {
             return Ok(Vec::new());
         }
-        let found = match self.broker.search(query, SearchOptions::default()).await {
+        let options = SearchOptions {
+            details: Some(true),
+            not_allowed: Some(true),
+            limit: None,
+        };
+        let found = match self.broker.search(query, options).await {
             Ok(found) => found,
             // KRunner asks at every key: without a broker there is just nothing to offer.
             Err(error) if broker_is_missing(&error) => return Ok(Vec::new()),
             Err(error) => return Err(error),
         };
-        let named = found
-            .iter()
-            .filter(|found| names(query, found) || value_after(query, &found.title).is_some())
-            .take(MOST_ROWS);
-        let rows = join_all(named.map(async |found| {
-            let described = self.broker.describe(&found.app, &found.action).await.ok()?;
-            let input = serde_json::from_str(&described.input).ok()?;
+        let rows = found.iter().filter_map(|found| {
+            let input = serde_json::from_str(found.input.as_deref()?).ok()?;
             row(query, found, &input)
-        }));
-        Ok(rows.await.into_iter().flatten().collect())
+        });
+        Ok(rows.take(MOST_ROWS).collect())
     }
 
     /// `KRunner` calls it just before `Run`, on Wayland.
@@ -232,8 +231,8 @@ fn row(query: &str, found: &Match, input: &Value) -> Option<Row> {
         }
         _ => return None,
     };
-    let subtext = if found.effect == "destroy" {
-        format!("{} · asks first", found.app_name)
+    let subtext = if found.effect == "destroy" || !found.allowed {
+        format!("{} · may ask first", found.app_name)
     } else {
         found.app_name.clone()
     };
@@ -297,6 +296,10 @@ mod tests {
             title: title.to_owned(),
             effect: "read".to_owned(),
             icon: None,
+            allowed: true,
+            description: None,
+            input: None,
+            output: None,
         }
     }
 

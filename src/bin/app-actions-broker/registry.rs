@@ -93,22 +93,28 @@ impl Registry {
         fs::rename(written, &self.allowed_file)
     }
 
-    /// The app, only when it is installed and the person allows it.
-    pub(crate) fn permitted(&self, app_id: &str) -> Result<App, Error> {
+    /// The app and whether the person allows it.
+    pub(crate) fn installed(&self, app_id: &str) -> Result<(App, bool), Error> {
         let app = self
             .find(app_id)
             .ok_or_else(|| Error::NotFound(format!("no app “{app_id}” offers actions")))?;
         let allowed = self
             .allowed()
             .map_err(|error| Error::Failed(format!("the permissions cannot be read: {error}")))?;
-        if allowed.contains(app_id) {
-            Ok(app)
-        } else {
-            Err(Error::Denied(format!(
-                "the person has not allowed the actions of {}",
-                app.name
-            )))
-        }
+        let allowed = allowed.contains(app_id);
+        Ok((app, allowed))
+    }
+
+    /// The manifest the app installs, read without starting it.
+    pub(crate) fn installed_manifest(&self, app: &App) -> Option<Result<Arc<Manifest>, Error>> {
+        let path = self
+            .data_dirs
+            .iter()
+            .map(|dir| dir.join("app-actions").join(format!("{}.json", app.id)))
+            .find(|path| path.is_file())?;
+        let text = fs::read_to_string(&path)
+            .map_err(|error| Error::Failed(format!("{}: {error}", path.display())));
+        Some(text.and_then(|text| parsed(app, &text)))
     }
 
     pub(crate) async fn manifest(
@@ -116,15 +122,8 @@ impl Registry {
         connection: &Connection,
         app: &App,
     ) -> Result<Arc<Manifest>, Error> {
-        let installed = self
-            .data_dirs
-            .iter()
-            .map(|dir| dir.join("app-actions").join(format!("{}.json", app.id)))
-            .find(|path| path.is_file());
-        if let Some(path) = installed {
-            let text = fs::read_to_string(&path)
-                .map_err(|error| Error::Failed(format!("{}: {error}", path.display())))?;
-            return parsed(app, &text);
+        if let Some(manifest) = self.installed_manifest(app) {
+            return manifest;
         }
         if let Some((changed, manifest)) = self.asked().get(&app.id)
             && *changed == app.changed
@@ -164,7 +163,7 @@ impl App {
     fn read(id: &str, path: &Path, locale: &Locale) -> Option<Self> {
         let changed = fs::metadata(path).and_then(|data| data.modified()).ok()?;
         let text = fs::read_to_string(path).ok()?;
-        let keys = desktop_entry(&text);
+        let keys = group(&text, "[Desktop Entry]");
         let offers_actions = keys
             .get("Implements")?
             .split(';')
@@ -182,9 +181,10 @@ impl App {
     }
 }
 
-fn desktop_entry(text: &str) -> BTreeMap<&str, &str> {
+/// The keys of one group of a file in the format of desktop entries.
+pub(crate) fn group<'a>(text: &'a str, name: &str) -> BTreeMap<&'a str, &'a str> {
     text.lines()
-        .skip_while(|line| line.trim_end() != "[Desktop Entry]")
+        .skip_while(|line| line.trim_end() != name)
         .skip(1)
         .take_while(|line| !line.starts_with('['))
         .filter(|line| !line.starts_with('#'))
@@ -198,8 +198,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_main_group_of_a_desktop_entry_is_read() {
+    fn only_the_group_asked_for_is_read() {
         let text = "# x\n[Desktop Entry]\nName = Notes\n[Desktop Action new]\nName=New\n";
-        assert_eq!(desktop_entry(text), BTreeMap::from([("Name", "Notes")]));
+        assert_eq!(
+            group(text, "[Desktop Entry]"),
+            BTreeMap::from([("Name", "Notes")])
+        );
     }
 }

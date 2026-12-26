@@ -1,8 +1,11 @@
-//! Reference broker of the App Actions draft. It asks for permission on its terminal.
+//! Reference broker of the App Actions draft. It asks for permission in a dialog
+//! of the desktop or, where there is none, on its terminal.
 
 mod broker;
 mod consent;
+mod portal;
 mod registry;
+mod remembered;
 mod running;
 
 use std::error::Error;
@@ -21,14 +24,16 @@ use consent::Consent;
 use registry::Registry;
 use running::Running;
 
-const USAGE: &str = "usage: app-actions-broker [list | allow <app-id> | disallow <app-id>]";
+const USAGE: &str =
+    "usage: app-actions-broker [--terminal | list | allow <app-id> | disallow <app-id>]";
 
 fn main() -> Result<(), Box<dyn Error>> {
     let registry = Registry::from_environment()?;
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
     match arguments[..] {
-        [] => serve(registry),
+        [] => serve(registry, false),
+        ["--terminal"] => serve(registry, true),
         ["list"] => {
             let allowed = registry.allowed()?;
             for app in registry.all() {
@@ -44,31 +49,39 @@ fn main() -> Result<(), Box<dyn Error>> {
         ["allow", app] if registry.find(app).is_none() => {
             Err(format!("no installed app “{app}” offers actions").into())
         }
-        [change @ ("allow" | "disallow"), app] => Ok(registry.set_allowed(app, change == "allow")?),
+        ["allow", app] => Ok(registry.set_allowed(app, true)?),
+        ["disallow", app] => {
+            registry.set_allowed(app, false)?;
+            forget(app)
+        }
         _ => Err(USAGE.into()),
     }
 }
 
 #[tokio::main]
-async fn serve(registry: Registry) -> Result<(), Box<dyn Error>> {
+async fn forget(app: &str) -> Result<(), Box<dyn Error>> {
+    let connection = Connection::session().await?;
+    Ok(remembered::forget(&connection, app).await?)
+}
+
+#[tokio::main]
+async fn serve(registry: Registry, terminal_only: bool) -> Result<(), Box<dyn Error>> {
     let registry = Arc::new(registry);
     let running = Arc::new(Running::default());
+    let connection = Connection::session().await?;
     let broker = Broker {
         registry: Arc::clone(&registry),
         running: Arc::clone(&running),
-        consent: Consent::on_terminal()?,
+        consent: Consent::new(connection.clone(), terminal_only)?,
     };
-    let connection = zbus::connection::Builder::session()
-        .serve_at(BROKER_PATH, broker)
-        .build()
-        .await?;
+    connection.object_server().at(BROKER_PATH, broker).await?;
     let progress = provider_signals(&connection, "Progress").await?;
     let manifests = provider_signals(&connection, "ManifestChanged").await?;
     let bus = DBusProxy::new(&connection).await?;
     let departures = bus.receive_name_owner_changed().await?;
     // Last, so that nobody finds the broker before it listens.
     connection.request_name(BROKER_NAME).await?;
-    eprintln!("The App Actions broker is running. It asks for permission here.");
+    eprintln!("The App Actions broker is running.");
     let emitter = SignalEmitter::new(&connection, BROKER_PATH)?;
     tokio::select! {
         () = pass_progress_on(progress, &running, &emitter) => {}

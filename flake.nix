@@ -24,6 +24,7 @@
           postInstall = ''
             install -Dm644 -t $out/share/krunner/dbusplugins krunner/*.desktop
             install -Dm644 -t $out/share/dbus-1/services krunner/*.service
+            install -Dm644 -t $out/share/dbus-1/services broker/*.service
             substituteInPlace $out/share/dbus-1/services/*.service --replace-fail /usr/bin $out/bin
           '';
         };

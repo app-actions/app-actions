@@ -48,7 +48,7 @@ the tests:
 ```sh
 nix develop
 cargo test                                    # on a private bus
-cargo run --bin app-actions-broker            # asks for permission in this terminal
+cargo run --bin app-actions-broker            # --terminal asks here, not in a dialog
 ```
 
 In another terminal:
@@ -59,6 +59,17 @@ app-actions-broker allow org.example.Notes
 busctl --user call io.github.app_actions.Broker /io/github/app_actions/Broker \
   io.github.app_actions.Broker1 Search 'sa{sv}' note 0
 ```
+
+The first action of an app that is not allowed asks whether to allow it.
+`app-actions-broker disallow` turns the app off and forgets what you chose not to be
+asked again.
+
+The broker asks in the permission dialog of the desktop's portals: GTK, GNOME, KDE and
+COSMIC have one, and `portals.conf` chooses which. Where there is none it asks on its
+terminal, and without a terminal it refuses. With
+[`broker/io.github.app_actions.Broker.service`](broker) in
+`~/.local/share/dbus-1/services/`, and the right path in `Exec`, D-Bus starts it when a
+client needs it. The Nix package installs that file.
 
 An AI agent starts `app-actions-mcp`, with no arguments, as an MCP server on stdin
 and stdout. It gets three tools whatever the number of apps: `search_actions`,
@@ -93,12 +104,13 @@ a notes app, with its code in [`notes.rs`](examples/notes.rs).
 - [`SPEC.md`](SPEC.md): the specification
 - [`interfaces/`](interfaces): D-Bus introspection XML
 - [`src/`](src): the reference broker, the MCP bridge and the KRunner runner
+- [`broker/`](broker): the D-Bus service file of the broker
 - [`krunner/`](krunner): the files that register the runner
 - [`examples/`](examples): an app that offers actions
 
 ## What is missing
 
-- The broker asks on its terminal, not in a window, and cannot remember an answer.
+- The broker asks in English only, though the titles of the actions are translated.
 - It recognizes the sandbox of Flatpak, not that of Snap.
 - It does not watch for installed or removed apps: `ActionsChanged` follows only
   `ManifestChanged`. Each search does read the files again.

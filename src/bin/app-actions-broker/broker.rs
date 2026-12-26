@@ -21,8 +21,9 @@ use zbus::names::{BusName, WellKnownName};
 use zbus::object_server::SignalEmitter;
 use zbus::{Connection, interface};
 
-use crate::consent::{Consent, Question};
+use crate::consent::{About, Answer, Consent, Question};
 use crate::registry::{App, Registry};
+use crate::remembered::{Memory, Remembered};
 use crate::running::{Running, Started};
 
 /// How often a cancellation is repeated to an app that does not know the invocation yet.
@@ -38,7 +39,8 @@ pub(crate) struct Broker {
 }
 
 struct Caller {
-    process: String,
+    program: String,
+    pid: u32,
 }
 
 struct Request<'a> {
@@ -66,22 +68,32 @@ impl Broker {
             .map_err(|error| Error::Failed(format!("the permissions cannot be read: {error}")))?;
         let mut manifests = JoinSet::new();
         let apps = self.registry.all();
-        for app in apps.into_iter().filter(|app| allowed.contains(&app.id)) {
+        for app in apps {
+            let allowed = allowed.contains(&app.id);
+            if !allowed && options.not_allowed != Some(true) {
+                continue;
+            }
             let (registry, connection) = (Arc::clone(&self.registry), connection.clone());
             manifests.spawn(async move {
-                let manifest = registry.manifest(&connection, &app).await;
-                (app, manifest)
+                // An app that is not allowed is never started.
+                let manifest = if allowed {
+                    Some(registry.manifest(&connection, &app).await)
+                } else {
+                    registry.installed_manifest(&app)
+                };
+                (app, allowed, manifest)
             });
         }
         let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
         let mut ranked = Vec::new();
-        for (app, manifest) in manifests.join_all().await {
+        for (app, allowed, manifest) in manifests.join_all().await {
             match manifest {
-                Ok(manifest) => ranked.extend(manifest.actions.iter().filter_map(|action| {
+                None => {}
+                Some(Ok(manifest)) => ranked.extend(manifest.actions.iter().filter_map(|action| {
                     let score = relevance(&words, &app, action, &self.registry.locale)?;
-                    Some((score, matched(&app, action, &self.registry.locale)))
+                    Some((score, self.matched(&app, allowed, action, &options)))
                 })),
-                Err(error) => eprintln!("{} is left out: {error}", app.id),
+                Some(Err(error)) => eprintln!("{} is left out: {error}", app.id),
             }
         }
         ranked.sort_by(|(a, left), (b, right)| {
@@ -107,7 +119,10 @@ impl Broker {
         action: &str,
     ) -> Result<Description, Error> {
         Caller::admit(connection, &header).await?;
-        let app = self.registry.permitted(app)?;
+        let (app, allowed) = self.registry.installed(app)?;
+        if !allowed {
+            return Err(not_allowed(&app));
+        }
         let manifest = self.registry.manifest(connection, &app).await?;
         let action = manifest
             .action(action)
@@ -224,33 +239,15 @@ impl Broker {
         request: &Request<'_>,
         started: &Started,
     ) -> Result<Provider1Proxy<'static>, Error> {
-        let app = self.registry.permitted(request.app)?;
+        let app = self.allowed_app(caller, request).await?;
         let manifest = self.registry.manifest(connection, &app).await?;
         let action = manifest
             .action(request.action)
             .ok_or_else(|| unknown(&app, request.action))?;
         check_files(action, request.arguments, request.files)?;
         if action.effect == Effect::Destroy || !request.files.is_empty() {
-            let question = Question {
-                client: request.client_name,
-                process: &caller.process,
-                app: &app.name,
-                action: action.title_in(&self.registry.locale),
-                arguments: request.arguments,
-                files: request
-                    .files
-                    .iter()
-                    .map(|(name, _, file)| Ok((name.as_str(), path_of(file)?)))
-                    .collect::<io::Result<_>>()
-                    .map_err(|error| Error::Failed(format!("a file has no path: {error}")))?,
-            };
-            if !self.consent.ask(&question).await {
-                return Err(Error::Denied(format!(
-                    "the person did not allow “{}” in {}",
-                    action.title_in(&self.registry.locale),
-                    app.name
-                )));
-            }
+            self.confirm(connection, caller, request, &app, action)
+                .await?;
         }
         let bus = DBusProxy::new(connection).await?;
         let name = WellKnownName::try_from(app.id.clone())?;
@@ -271,16 +268,116 @@ impl Broker {
     }
 }
 
+impl Broker {
+    /// Asks whether to allow an app the first time a client uses it.
+    async fn allowed_app(&self, caller: &Caller, request: &Request<'_>) -> Result<App, Error> {
+        let (app, allowed) = self.registry.installed(request.app)?;
+        if allowed {
+            return Ok(app);
+        }
+        let question = Question {
+            client: request.client_name,
+            process: &caller.process(),
+            app_id: &app.id,
+            app: &app.name,
+            about: About::App,
+        };
+        if self.consent.ask(&question, false).await == Answer::No {
+            return Err(not_allowed(&app));
+        }
+        self.registry
+            .set_allowed(&app.id, true)
+            .map_err(|error| Error::Failed(format!("the permission was not saved: {error}")))?;
+        Ok(app)
+    }
+
+    /// Asks before an action that may destroy something or receives a file.
+    async fn confirm(
+        &self,
+        connection: &Connection,
+        caller: &Caller,
+        request: &Request<'_>,
+        app: &App,
+        action: &Action,
+    ) -> Result<(), Error> {
+        let title = action.title_in(&self.registry.locale);
+        let client = format!("{} ({})", request.client_name, caller.program);
+        let remembered = Remembered::new(connection, &app.id, &action.id, client).await?;
+        // The person sees every file that is handed over.
+        let memory = if request.files.is_empty() {
+            remembered.read().await
+        } else {
+            Memory::Missing
+        };
+        if memory == Memory::Allowed {
+            return Ok(());
+        }
+        let question = Question {
+            client: request.client_name,
+            process: &caller.process(),
+            app_id: &app.id,
+            app: &app.name,
+            about: About::Action {
+                title,
+                arguments: request.arguments,
+                files: request
+                    .files
+                    .iter()
+                    .map(|(name, _, file)| Ok((name.as_str(), path_of(file)?)))
+                    .collect::<io::Result<_>>()
+                    .map_err(|error| Error::Failed(format!("a file has no path: {error}")))?,
+            },
+        };
+        match self.consent.ask(&question, memory == Memory::Nothing).await {
+            Answer::Once => {}
+            Answer::Always => {
+                if let Err(error) = remembered.allow().await {
+                    eprintln!("the answer was not remembered: {error}");
+                }
+            }
+            Answer::No => {
+                return Err(Error::Denied(format!(
+                    "the person did not allow “{title}” in {}",
+                    app.name
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn matched(&self, app: &App, allowed: bool, action: &Action, options: &SearchOptions) -> Match {
+        let details = options.details == Some(true);
+        Match {
+            app: app.id.clone(),
+            app_name: app.name.clone(),
+            action: action.id.clone(),
+            title: action.title_in(&self.registry.locale).to_owned(),
+            effect: action.effect.as_str().to_owned(),
+            icon: app.icon.clone(),
+            allowed,
+            description: details.then(|| action.description.clone()),
+            input: details.then(|| action.input.to_string()),
+            output: action
+                .output
+                .as_ref()
+                .filter(|_| details)
+                .map(Value::to_string),
+        }
+    }
+}
+
 impl Caller {
+    fn process(&self) -> String {
+        format!("{}, process {}", self.program, self.pid)
+    }
+
     async fn admit(connection: &Connection, header: &Header<'_>) -> Result<Self, Error> {
         let pid = process_outside_sandbox(connection, header).await?;
         let program = std::fs::read_link(format!("/proc/{pid}/exe")).map_or_else(
             |_| "unknown program".to_owned(),
             |path| path.display().to_string(),
         );
-        Ok(Self {
-            process: format!("{program}, process {pid}"),
-        })
+        Ok(Self { program, pid })
     }
 }
 
@@ -302,15 +399,11 @@ async fn cancel_in(provider: &Provider1Proxy<'_>, id: &str) -> Result<(), Error>
     provider.cancel(id).await
 }
 
-fn matched(app: &App, action: &Action, locale: &Locale) -> Match {
-    Match {
-        app: app.id.clone(),
-        app_name: app.name.clone(),
-        action: action.id.clone(),
-        title: action.title_in(locale).to_owned(),
-        effect: action.effect.as_str().to_owned(),
-        icon: app.icon.clone(),
-    }
+fn not_allowed(app: &App) -> Error {
+    Error::Denied(format!(
+        "the person has not allowed the actions of {}",
+        app.name
+    ))
 }
 
 /// `None` when no word of the query appears. The untranslated title counts too. A title weighs more than a description.

@@ -51,6 +51,10 @@ pub struct Outcome {
 #[zbus(signature = "a{sv}", rename_all = "kebab-case")]
 pub struct SearchOptions {
     pub limit: Option<u32>,
+    /// Also the description and the schemas of each action.
+    pub details: Option<bool>,
+    /// Also the actions of apps the person has not allowed yet.
+    pub not_allowed: Option<bool>,
 }
 
 #[derive(Debug, SerializeDict, DeserializeDict, Type)]
@@ -63,6 +67,10 @@ pub struct Match {
     pub effect: String,
     /// As in the desktop entry: a name in the icon theme or an absolute path.
     pub icon: Option<String>,
+    pub allowed: bool,
+    pub description: Option<String>,
+    pub input: Option<String>,
+    pub output: Option<String>,
 }
 
 #[derive(Debug, SerializeDict, DeserializeDict, Type)]

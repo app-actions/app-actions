@@ -1,28 +1,102 @@
-//! Asks the person, on the terminal the broker runs in.
+//! Asks the person, in a dialog of the desktop or on a terminal.
 
 use std::fmt::Write as _;
-use std::io::{self, BufRead};
+use std::io::{self, BufRead, IsTerminal};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
 use tokio::sync::{Mutex, mpsc};
+use zbus::Connection;
+
+use crate::portal;
+
+/// Enough to recognize a value without pushing the buttons out of the screen.
+const LONGEST_VALUE: usize = 300;
+const MOST_LINES: usize = 12;
 
 pub(crate) struct Question<'a> {
     pub(crate) client: &'a str,
     pub(crate) process: &'a str,
+    pub(crate) app_id: &'a str,
     pub(crate) app: &'a str,
-    pub(crate) action: &'a str,
-    pub(crate) arguments: &'a Value,
-    pub(crate) files: Vec<(&'a str, PathBuf)>,
+    pub(crate) about: About<'a>,
+}
+
+pub(crate) enum About<'a> {
+    /// Whether the app may offer its actions at all.
+    App,
+    Action {
+        title: &'a str,
+        arguments: &'a Value,
+        files: Vec<(&'a str, PathBuf)>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Answer {
+    No,
+    Once,
+    Always,
 }
 
 #[derive(Debug)]
 pub(crate) struct Consent {
+    connection: Connection,
+    terminal: Option<Terminal>,
+    /// Only the terminal, even where there are dialogs.
+    terminal_only: bool,
+    /// One question at a time.
+    asking: Mutex<()>,
+    asked: AtomicU64,
+}
+
+#[derive(Debug)]
+struct Terminal {
     lines: Mutex<mpsc::UnboundedReceiver<String>>,
 }
 
 impl Consent {
-    pub(crate) fn on_terminal() -> io::Result<Self> {
+    pub(crate) fn new(connection: Connection, terminal_only: bool) -> io::Result<Self> {
+        let has_terminal = terminal_only || io::stdin().is_terminal();
+        Ok(Self {
+            connection,
+            terminal: has_terminal.then(Terminal::open).transpose()?,
+            terminal_only,
+            asking: Mutex::default(),
+            asked: AtomicU64::default(),
+        })
+    }
+
+    /// A question that cannot be shown is refused.
+    pub(crate) async fn ask(&self, question: &Question<'_>, offer_to_remember: bool) -> Answer {
+        let _turn = self.asking.lock().await;
+        if !self.terminal_only
+            && let Some(backend) = portal::backend()
+        {
+            let number = self.asked.fetch_add(1, Ordering::Relaxed);
+            let shown = portal::ask(
+                &self.connection,
+                &backend,
+                number,
+                question,
+                offer_to_remember,
+            );
+            match shown.await {
+                Ok(answer) => return answer,
+                Err(error) => eprintln!("{backend} did not show the question: {error}"),
+            }
+        }
+        if let Some(terminal) = &self.terminal {
+            return terminal.ask(question, offer_to_remember).await;
+        }
+        eprintln!("refused, there is no way to ask: {}", question.summary());
+        Answer::No
+    }
+}
+
+impl Terminal {
+    fn open() -> io::Result<Self> {
         let (sender, lines) = mpsc::unbounded_channel();
         std::thread::Builder::new()
             .name("terminal".to_owned())
@@ -38,16 +112,29 @@ impl Consent {
         })
     }
 
-    /// One question at a time. A closed terminal refuses.
-    pub(crate) async fn ask(&self, question: &Question<'_>) -> bool {
+    /// A closed terminal refuses.
+    async fn ask(&self, question: &Question<'_>, offer_to_remember: bool) -> Answer {
         let mut lines = self.lines.lock().await;
         // What was typed before the question is not an answer to it.
         while lines.try_recv().is_ok() {}
-        eprint!("{question}");
+        let answers = if offer_to_remember {
+            "y/N/always"
+        } else {
+            "y/N"
+        };
+        eprint!(
+            "\n{}\n{}\nAllow? [{answers}]\n",
+            question.summary(),
+            question.details()
+        );
         let mut withdrawn = Withdrawn(true);
         let answer = lines.recv().await;
         withdrawn.0 = false;
-        answer.is_some_and(|line| matches!(line.trim(), "y" | "yes"))
+        match answer.as_deref().map(str::trim) {
+            Some("y" | "yes") => Answer::Once,
+            Some("always") if offer_to_remember => Answer::Always,
+            _ => Answer::No,
+        }
     }
 }
 
@@ -61,33 +148,60 @@ impl Drop for Withdrawn {
     }
 }
 
-impl std::fmt::Display for Question<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        writeln!(
-            f,
-            "\n“{}” ({}) wants to run “{}” in {}",
-            printable(self.client),
-            printable(self.process),
-            printable(self.action),
-            printable(self.app)
-        )?;
-        for (name, value) in self.arguments.as_object().into_iter().flatten() {
-            writeln!(
-                f,
-                "  {}: {}",
-                printable(name),
-                printable(&value.to_string())
-            )?;
+impl Question<'_> {
+    /// One line: who wants what.
+    pub(crate) fn summary(&self) -> String {
+        let (client, app) = (shown(self.client), shown(self.app));
+        match self.about {
+            About::App => format!("“{client}” wants to use {app}, which is not allowed yet"),
+            About::Action { title, .. } => {
+                format!("“{client}” wants to run “{}” in {app}", shown(title))
+            }
         }
-        for (name, path) in &self.files {
-            writeln!(
-                f,
-                "  file {}: {}",
-                printable(name),
-                printable(&path.to_string_lossy())
-            )?;
+    }
+
+    pub(crate) fn details(&self) -> String {
+        let mut lines = vec![format!("Program: {}", shown(self.process))];
+        match &self.about {
+            About::App => lines.push(
+                "Every program will be able to run its actions. You are still asked before one \
+                 that may lose data and before the app gets a file."
+                    .to_owned(),
+            ),
+            About::Action {
+                arguments, files, ..
+            } => {
+                // First, so that no number of arguments can leave them out.
+                lines.extend(files.iter().map(|(name, path)| {
+                    format!("File {}: {}", shown(name), shown(&path.to_string_lossy()))
+                }));
+                let arguments = arguments.as_object().into_iter().flatten();
+                lines.extend(arguments.map(|(name, value)| {
+                    format!("{}: {}", shown(name), shown(&value.to_string()))
+                }));
+            }
         }
-        writeln!(f, "Allow? [y/N]")
+        if let Some(hidden) = lines
+            .len()
+            .checked_sub(MOST_LINES)
+            .filter(|hidden| *hidden > 0)
+        {
+            lines.truncate(MOST_LINES);
+            lines.push(format!("… and {hidden} more, not shown here"));
+        }
+        lines.join("\n")
+    }
+}
+
+/// Printable and short, saying how much is left out.
+fn shown(text: &str) -> String {
+    match text.char_indices().nth(LONGEST_VALUE) {
+        Some((end, _)) => format!(
+            "{}… ({} more characters)",
+            printable(&text[..end]),
+            text[end..].chars().count()
+        ),
+        None => printable(text),
     }
 }
 
@@ -111,18 +225,42 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    #[test]
-    fn an_app_cannot_draw_over_the_question() {
-        let question = Question {
+    fn question<'a>(arguments: &'a Value, files: Vec<(&'a str, PathBuf)>) -> Question<'a> {
+        Question {
             client: "a\u{1b}[2Kb",
             process: "/bin/x",
+            app_id: "org.example.Notes",
             app: "Notes\nAllow? [y/N]",
-            action: "Read\u{202e}",
-            arguments: &json!({"id": "1\n2", "k\r": "\u{9b}2K"}),
-            files: Vec::new(),
-        };
-        let shown = question.to_string();
-        assert_eq!(shown.lines().count(), 5);
+            about: About::Action {
+                title: "Read\u{202e}",
+                arguments,
+                files,
+            },
+        }
+    }
+
+    #[test]
+    fn an_app_cannot_draw_over_the_question() {
+        let arguments = json!({"id": "1\n2", "k\r": "\u{9b}2K"});
+        let question = question(&arguments, Vec::new());
+        assert_eq!(question.summary().lines().count(), 1);
+        assert_eq!(question.details().lines().count(), 3);
+        let shown = question.summary() + &question.details();
         assert!(!shown.contains(['\u{1b}', '\u{202e}', '\u{9b}', '\r']));
+    }
+
+    #[test]
+    fn what_does_not_fit_is_said_and_never_a_file() {
+        let mut arguments: serde_json::Map<String, Value> =
+            (0..50).map(|n| (format!("a{n}"), json!(n))).collect();
+        arguments.insert("a".to_owned(), json!("x".repeat(1000)));
+        let arguments = Value::Object(arguments);
+        let details = question(&arguments, vec![("f", PathBuf::from("/secret"))]).details();
+        assert!(details.contains("File f: /secret"), "{details}");
+        assert!(details.contains("more characters)"), "{details}");
+        assert!(
+            details.ends_with("… and 41 more, not shown here"),
+            "{details}"
+        );
     }
 }

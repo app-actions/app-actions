@@ -130,7 +130,10 @@ impl Bridge {
             .and_then(|limit| u32::try_from(limit).ok())
             .unwrap_or(DEFAULT_LIMIT)
             .min(MOST_RESULTS);
-        let options = SearchOptions { limit: Some(limit) };
+        let options = SearchOptions {
+            limit: Some(limit),
+            ..SearchOptions::default()
+        };
         let query = arguments["query"].as_str().unwrap_or_default();
         let found = self
             .broker
