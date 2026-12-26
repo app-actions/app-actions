@@ -90,14 +90,22 @@ impl Notes {
 impl Notes {
     fn search(&self, query: &str) -> Outcome {
         let notes = locked(&self.notes);
-        let found: Vec<Value> = notes
+        let found: Vec<(usize, &String)> = notes
             .iter()
             .enumerate()
             .filter(|(_, note)| note.contains(query))
+            .collect();
+        let mut text = format!("{} notes", found.len());
+        for (_, note) in &found {
+            text.push('\n');
+            text.push_str(note);
+        }
+        let found: Vec<Value> = found
+            .into_iter()
             .map(|(id, note)| json!({"id": id.to_string(), "text": note}))
             .collect();
         Outcome {
-            text: Some(format!("{} notes", found.len())),
+            text: Some(text),
             data: Some(json!({"notes": found}).to_string()),
             files: None,
         }
