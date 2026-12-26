@@ -55,14 +55,20 @@ cargo run --bin app-actions-broker            # --terminal asks here, not in a d
 temporary folder with a minimal runtime. It needs `flatpak` and `patchelf`, and downloads
 nothing.
 
-In another terminal:
+To use it in your own session, install the broker and the notes example for your user.
+D-Bus starts both when they are needed:
 
 ```sh
-app-actions-broker list                       # the installed apps with actions
-app-actions-broker allow org.example.Notes
-busctl --user call io.github.app_actions.Broker /io/github/app_actions/Broker \
-  io.github.app_actions.Broker1 Search 'sa{sv}' note 0
+examples/try.sh                               # `examples/try.sh remove` undoes it
+alias broker='busctl --user --timeout=300 call io.github.app_actions.Broker \
+  /io/github/app_actions/Broker io.github.app_actions.Broker1'
+broker Invoke 'ssssa{sv}' 1 org.example.Notes search-notes '{"query":"bread"}' 0
+broker Invoke 'ssssa{sv}' 2 org.example.Notes delete-note '{"id":"0"}' 0   # asks first
+broker Search 'sa{sv}' note 0
+target/debug/app-actions-broker list          # also: allow <app-id>, disallow <app-id>
 ```
+
+`Search` shows only the apps you have allowed, so here it comes after the first `Invoke`.
 
 The first action of an app that is not allowed asks whether to allow it.
 `app-actions-broker disallow` turns the app off and forgets what you chose not to be
