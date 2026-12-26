@@ -51,6 +51,10 @@ cargo test                                    # on a private bus
 cargo run --bin app-actions-broker            # --terminal asks here, not in a dialog
 ```
 
+`cargo test -- --ignored` also runs the example as a Flatpak app, installed in a
+temporary folder with a minimal runtime. It needs `flatpak` and `patchelf`, and downloads
+nothing.
+
 In another terminal:
 
 ```sh
@@ -105,6 +109,10 @@ Install a manifest, a D-Bus service file and one more key in the desktop entry, 
 serve `io.github.app_actions.Provider1`. [`examples/`](examples) has all of them for
 a notes app, with its code in [`notes.rs`](examples/notes.rs).
 
+A Flatpak app also needs `--talk-name=io.github.app_actions.Broker` in its `finish-args`.
+Flatpak does not export the manifest, so the app has to answer `GetManifest`; the broker
+starts it once to ask, after the person allows it.
+
 ## Contents
 
 - [`SPEC.md`](SPEC.md): the specification
@@ -129,7 +137,7 @@ a notes app, with its code in [`notes.rs`](examples/notes.rs).
 - [ ] Two real apps: a simple one and a demanding one
 - [ ] An app by other authors, in GTK or Qt and not in Rust
 - [ ] The broker running on GNOME and on KDE Plasma
-- [ ] A Flatpak app working from end to end
+- [x] A Flatpak app working from end to end
 
 ## License
 

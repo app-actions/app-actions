@@ -79,6 +79,9 @@ impl Session {
         for folder in ["applications", "app-actions", "services"] {
             fs::create_dir_all(data.join(folder)).unwrap();
         }
+        let private = fs::Permissions::from_mode(0o700);
+        fs::create_dir(dir.path().join("run")).unwrap();
+        fs::set_permissions(dir.path().join("run"), private).unwrap();
         let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
         fs::copy(
             examples.join("org.example.Notes.desktop"),
@@ -155,6 +158,7 @@ impl Session {
             .env("XDG_DATA_DIRS", dir.join("none"))
             .env("XDG_CONFIG_HOME", dir.join("config"))
             .env("HOME", dir)
+            .env("XDG_RUNTIME_DIR", dir.join("run"))
             .env("XDG_CACHE_HOME", dir.join("cache"))
             .env("XDG_CONFIG_DIRS", dir.join("none"));
         command
@@ -447,7 +451,15 @@ struct Agent {
 impl Agent {
     fn start(session: &Session) -> Self {
         let program = env!("CARGO_BIN_EXE_app-actions-mcp");
-        let mut bridge = Session::command(session.dir.path(), &session.address, program)
+        Self::run_by(&mut Session::command(
+            session.dir.path(),
+            &session.address,
+            program,
+        ))
+    }
+
+    fn run_by(command: &mut Command) -> Self {
+        let mut bridge = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -804,6 +816,50 @@ async fn a_returned_file_that_is_writable_or_not_regular_never_reaches_the_clien
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_action_that_changed_since_it_was_listed_does_not_run_unseen() {
+    let session = Session::start(false);
+    session.set_allowed("allow");
+    let client = session.client().await;
+    let serve = async |effect: &str| {
+        let app = session.connect().await;
+        let mut messages = MessageStream::from(&app);
+        app.request_name(NOTES).await.unwrap();
+        let manifest = json!({"version": 0, "actions": [
+            {"id": "tidy", "title": "Tidy", "description": "Tidies.", "effect": effect}]})
+        .to_string();
+        let answering = app.clone();
+        tokio::spawn(async move {
+            while let Some(Ok(call)) = messages.next().await {
+                let header = call.header();
+                match header.member().map(MemberName::as_str) {
+                    Some("GetManifest") => answering.reply(&header, &manifest).await.unwrap(),
+                    Some("Invoke") => answering.reply(&header, &Outcome::default()).await.unwrap(),
+                    _ => {}
+                }
+            }
+        });
+        app
+    };
+    let run = async || {
+        client
+            .invoke("1", NOTES, "tidy", "", InvokeOptions::default())
+            .await
+    };
+    let old = serve("read").await;
+    run().await.unwrap();
+    old.release_name(NOTES).await.unwrap();
+    // As after an update: the same desktop entry, another process.
+    let _new = serve("destroy").await;
+    let refused = run().await;
+    assert!(
+        matches!(&refused, Err(Error::Failed(text)) if text.contains("changed")),
+        "{refused:?}"
+    );
+    let found = client.search("tidy", SearchOptions::default()).await;
+    assert_eq!(found.unwrap()[0].effect, "destroy");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_cancellation_that_overtakes_its_invocation_is_repeated() {
     let session = Session::start(true);
     session.set_allowed("allow");
@@ -1024,5 +1080,222 @@ async fn a_dialog_closes_when_its_client_cancels() {
     let close = next_call(&mut desktop.messages, "Close").await;
     assert_eq!(close.header().path().unwrap().as_str(), shown.0.as_str());
     let outcome = dialog.await.unwrap();
+    assert!(matches!(outcome, Err(Error::Cancelled(_))), "{outcome:?}");
+}
+
+/// Installs programs of this crate as Flatpak apps, in the home folder of the session.
+struct Flatpak<'a> {
+    session: &'a Session,
+    folder: PathBuf,
+}
+
+impl Flatpak<'_> {
+    const INTERPRETER: &'static str = "/usr/lib/interpreter.so";
+
+    /// With a runtime that has only the libraries of `program`.
+    fn with_runtime_for<'a>(session: &'a Session, program: &Path) -> Flatpak<'a> {
+        let folder = session.dir.path().join("flatpak");
+        let flatpak = Flatpak { session, folder };
+        let runtime = flatpak.folder.join("runtime");
+        for part in ["files", "var", "usr/bin", "usr/etc", "usr/lib"] {
+            fs::create_dir_all(runtime.join(part)).unwrap();
+        }
+        let id = format!("org.example.Platform/{}/1", std::env::consts::ARCH);
+        fs::write(
+            runtime.join("metadata"),
+            format!("[Runtime]\nname=org.example.Platform\nruntime={id}\nsdk={id}\n"),
+        )
+        .unwrap();
+        let program = program.to_str().unwrap();
+        for library in flatpak.output("ldd", &[program]).split_whitespace() {
+            let library = Path::new(library);
+            if library.is_absolute() {
+                let copy = runtime.join("usr/lib").join(library.file_name().unwrap());
+                // The interpreter may be listed twice, and copies keep a read-only mode.
+                if !copy.exists() {
+                    fs::copy(library, copy).unwrap();
+                }
+            }
+        }
+        let interpreter = flatpak.output("patchelf", &["--print-interpreter", program]);
+        let inside = runtime.join(Flatpak::INTERPRETER.trim_start_matches('/'));
+        fs::copy(interpreter.trim(), inside).unwrap();
+        let (repository, runtime) = (flatpak.path("repository"), flatpak.path("runtime"));
+        flatpak.output(
+            "flatpak",
+            &["build-export", "--runtime", &repository, &runtime, "1"],
+        );
+        flatpak.output(
+            "flatpak",
+            &[
+                "remote-add",
+                "--user",
+                "--no-gpg-verify",
+                "local",
+                &repository,
+            ],
+        );
+        flatpak.install("org.example.Platform");
+        flatpak
+    }
+
+    fn path(&self, name: &str) -> String {
+        self.folder.join(name).to_str().unwrap().to_owned()
+    }
+
+    fn command(&self, program: &str) -> Command {
+        Session::command(self.session.dir.path(), &self.session.address, program)
+    }
+
+    fn output(&self, program: &str, arguments: &[&str]) -> String {
+        let done = self.command(program).args(arguments).output();
+        let done = done.unwrap_or_else(|error| panic!("{program}: {error}"));
+        let problem = String::from_utf8_lossy(&done.stderr);
+        assert!(done.status.success(), "{program} {arguments:?}: {problem}");
+        String::from_utf8(done.stdout).unwrap()
+    }
+
+    fn install(&self, id: &str) {
+        let arguments = ["install", "--user", "--noninteractive", "local", id];
+        self.output("flatpak", &arguments);
+    }
+
+    /// `files` are paths in the app and their content.
+    fn add(&self, id: &str, program: &Path, permission: &str, files: &[(&str, &str)]) {
+        let app = self.path(id);
+        let platform = "org.example.Platform";
+        self.output(
+            "flatpak",
+            &["build-init", &app, id, platform, platform, "1"],
+        );
+        let inside = self.folder.join(id).join("files");
+        fs::create_dir_all(inside.join("bin")).unwrap();
+        fs::copy(program, inside.join("bin/program")).unwrap();
+        let copy = inside.join("bin/program").to_str().unwrap().to_owned();
+        self.output("patchelf", &["--set-interpreter", Self::INTERPRETER, &copy]);
+        self.output("patchelf", &["--set-rpath", "/usr/lib", &copy]);
+        for (path, text) in files {
+            let path = inside.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let finish = ["build-finish", &app, "--command=program", permission];
+        self.output("flatpak", &finish);
+        let repository = self.path("repository");
+        self.output("flatpak", &["build-export", &repository, &app, "1"]);
+        self.install(id);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs flatpak and patchelf"]
+async fn a_flatpak_app_offers_actions_and_a_sandboxed_client_is_refused() {
+    let mut session = Session::start(false);
+    let data = session.dir.path().join("data");
+    let entry = data.join("applications/org.example.Notes.desktop");
+    let service = data.join("services/org.example.Notes.service");
+    let entry_text = fs::read_to_string(&entry).unwrap();
+    // Only what Flatpak exports is left to find the app.
+    fs::remove_file(&entry).unwrap();
+    fs::remove_file(&service).unwrap();
+
+    let bridge = Path::new(env!("CARGO_BIN_EXE_app-actions-mcp"));
+    let notes = bridge.with_file_name("examples").join("notes");
+    let flatpak = Flatpak::with_runtime_for(&session, &notes);
+    let talk = "--talk-name=io.github.app_actions.Broker";
+    let files = [
+        ("share/applications/org.example.Notes.desktop", &*entry_text),
+        (
+            "share/app-actions/org.example.Notes.json",
+            include_str!("../examples/org.example.Notes.json"),
+        ),
+        (
+            "share/dbus-1/services/org.example.Notes.service",
+            "[D-BUS Service]\nName=org.example.Notes\nExec=/app/bin/program\n",
+        ),
+    ];
+    flatpak.add(NOTES, &notes, talk, &files);
+    let filtered = "org.example.Filtered";
+    let unfiltered = "org.example.Unfiltered";
+    flatpak.add(filtered, bridge, talk, &[]);
+    flatpak.add(unfiltered, bridge, "--socket=session-bus", &[]);
+
+    let exports = data.join("flatpak/exports/share");
+    assert!(!exports.join("app-actions").exists());
+    std::os::unix::fs::symlink(
+        exports.join("applications/org.example.Notes.desktop"),
+        &entry,
+    )
+    .unwrap();
+    // Some distributions write the path of a system-wide Flatpak there.
+    let exported = exports.join("dbus-1/services/org.example.Notes.service");
+    let exported = fs::read_to_string(exported).unwrap();
+    let (before, arguments) = exported.split_once("flatpak run").unwrap();
+    let start = before.rfind("Exec=").unwrap();
+    let program = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|folder| folder.join("flatpak"))
+        .find(|program| program.is_file())
+        .unwrap();
+    let text = format!(
+        "{}Exec={} run{arguments}",
+        &before[..start],
+        program.display()
+    );
+    fs::write(&service, text).unwrap();
+    let mut refused = Vec::new();
+    for client in [filtered, unfiltered] {
+        let mut agent = Agent::run_by(flatpak.command("flatpak").args(["run", client]));
+        agent.call(1, "search_actions", &json!({"query": ""}));
+        refused.push(agent.next()["result"].to_string());
+    }
+    for answer in refused {
+        assert!(answer.contains("apps in a sandbox"), "{answer}");
+    }
+
+    session.set_allowed("allow");
+    let client = session.client().await;
+    let bus = zbus::fdo::DBusProxy::new(client.inner().connection())
+        .await
+        .unwrap();
+    bus.reload_config().await.unwrap();
+    // The manifest comes from inside the sandbox.
+    let found = client.search("", SearchOptions::default()).await.unwrap();
+    assert_eq!(found.len(), 5);
+    let pid = bus
+        .get_connection_unix_process_id(NOTES.try_into().unwrap())
+        .await
+        .unwrap();
+    assert!(Path::new(&format!("/proc/{pid}/root/.flatpak-info")).exists());
+
+    let path = session.file("list.txt", "Milk and eggs");
+    let file = File::open(&path).unwrap();
+    let caller = client.clone();
+    let import = tokio::spawn(async move {
+        let arguments = json!({"file": "list"}).to_string();
+        caller
+            .invoke("1", NOTES, "import-note", &arguments, passed("list", file))
+            .await
+    });
+    let question = session.answer("y");
+    assert!(question.contains(path.to_str().unwrap()), "{question}");
+    import.await.unwrap().unwrap();
+    let exported = client
+        .invoke("1", NOTES, "export-notes", "", InvokeOptions::default())
+        .await
+        .unwrap();
+    let folder = session.dir.path().join("saved");
+    let saved = app_actions::files::save(exported.files.unwrap(), folder)
+        .await
+        .unwrap();
+    let text = fs::read_to_string(&saved[0]).unwrap();
+    assert_eq!(text, "Buy bread\nCall Ana\nMilk and eggs\n");
+
+    let mut progress = client.receive_progress().await.unwrap();
+    let caller = client.clone();
+    let check = tokio::spawn(async move { invoke(&caller, "check-notes", json!({})).await });
+    let step = tokio::time::timeout(PATIENCE, progress.next()).await;
+    assert_eq!(step.unwrap().unwrap().args().unwrap().invocation(), "1");
+    client.cancel("1").await.unwrap();
+    let outcome = check.await.unwrap();
     assert!(matches!(outcome, Err(Error::Cancelled(_))), "{outcome:?}");
 }
