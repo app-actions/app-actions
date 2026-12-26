@@ -22,8 +22,8 @@ is not a freedesktop.org specification.
 | AI agents | One entry in their configuration, through a bridge for the [Model Context Protocol](https://modelcontextprotocol.io) |
 
 The bridge for AI is one more client of the broker: the specification does not
-depend on it. Of these clients, only that bridge exists today; one for Rofi or
-KRunner is a good first contribution.
+depend on it. Of these clients, that bridge and one for KRunner exist today; one for
+Rofi or GNOME Shell is a good first contribution.
 
 ## How it works
 
@@ -64,6 +64,24 @@ An AI agent starts `app-actions-mcp`, with no arguments, as an MCP server on std
 and stdout. It gets three tools whatever the number of apps: `search_actions`,
 `describe_action` and `run_action`.
 
+### In KRunner
+
+Copy the two files of [`krunner/`](krunner) and start KRunner again; the Nix package
+installs them already:
+
+| File | Folder |
+|---|---|
+| `io.github.app_actions.KRunner.desktop` | `~/.local/share/krunner/dbusplugins/` |
+| `io.github.app_actions.KRunner.service`, with the path of `app-actions-krunner` in `Exec` | `~/.local/share/dbus-1/services/` |
+
+Type words of an action's title, such as `check notes`, and press Enter. When an action
+requires one text or number, write it after the title: `search notes bread`. The words of
+the title may be shortened: `sea not bread`. The result, or the reason it failed, arrives
+as a notification.
+
+KRunner has a single line to write in, so an action that requires a file or more than one
+argument does not appear.
+
 ## Add actions to an app
 
 Install a manifest, a D-Bus service file and one more key in the desktop entry, and
@@ -74,23 +92,25 @@ a notes app, with its code in [`notes.rs`](examples/notes.rs).
 
 - [`SPEC.md`](SPEC.md): the specification
 - [`interfaces/`](interfaces): D-Bus introspection XML
-- [`src/`](src): the reference broker and the MCP bridge
+- [`src/`](src): the reference broker, the MCP bridge and the KRunner runner
+- [`krunner/`](krunner): the files that register the runner
 - [`examples/`](examples): an app that offers actions
 
-## What the broker does not do yet
+## What is missing
 
-- It asks on its terminal, not in a window, and cannot remember an answer.
+- The broker asks on its terminal, not in a window, and cannot remember an answer.
 - It recognizes the sandbox of Flatpak, not that of Snap.
 - It does not put the person's default app first when two match equally.
 - It does not watch for installed or removed apps: `ActionsChanged` follows only
   `ManifestChanged`. Each search does read the files again.
 - It always gives titles in the language of the manifest, never a translation.
-- The MCP bridge does not hand over the files an action returns.
+- Neither the MCP bridge nor the KRunner runner hands over the files an action returns.
+- The KRunner runner shows no progress and cannot cancel an action.
 
 ## Before v1
 
 - [x] Reference broker, with a stdio bridge for MCP
-- [ ] A client that does not use MCP, such as Rofi or KRunner
+- [x] A client that does not use MCP: KRunner
 - [ ] Two real apps: a simple one and a demanding one
 - [ ] An app by other authors, in GTK or Qt and not in Rust
 - [ ] The broker running on GNOME and on KDE Plasma

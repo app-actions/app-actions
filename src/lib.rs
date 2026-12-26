@@ -2,6 +2,8 @@
 
 pub mod manifest;
 
+use std::io;
+
 use serde_json::Value;
 use zbus::fdo::DBusProxy;
 use zbus::message::Header;
@@ -148,4 +150,43 @@ pub async fn require_broker(connection: &Connection, header: &Header<'_>) -> Res
             "only the App Actions broker may call this app".to_owned(),
         )),
     }
+}
+
+/// The process that sent a call, for services that run actions for others.
+///
+/// # Errors
+///
+/// `Denied` when it is in a sandbox or cannot be identified.
+pub async fn process_outside_sandbox(
+    connection: &Connection,
+    header: &Header<'_>,
+) -> Result<u32, Error> {
+    let sender = header
+        .sender()
+        .ok_or_else(|| Error::Denied("the call has no sender".to_owned()))?;
+    let pid = DBusProxy::new(connection)
+        .await?
+        .get_connection_credentials(BusName::from(sender.clone()))
+        .await
+        .map_err(zbus::Error::from)?
+        .process_id()
+        .ok_or_else(|| Error::Denied("the caller cannot be identified".to_owned()))?;
+    // Any other answer than "no such file" may hide a sandbox.
+    let outside = std::fs::symlink_metadata(format!("/proc/{pid}/root/.flatpak-info"))
+        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
+    if outside {
+        Ok(pid)
+    } else {
+        Err(Error::Denied(
+            "apps in a sandbox may not use the broker".to_owned(),
+        ))
+    }
+}
+
+/// Whether a call failed because no broker is running.
+#[must_use]
+pub fn broker_is_missing(error: &Error) -> bool {
+    error
+        .to_string()
+        .contains("org.freedesktop.DBus.Error.ServiceUnknown")
 }

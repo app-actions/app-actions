@@ -8,7 +8,7 @@ use std::sync::Arc;
 use app_actions::manifest::{Action, Effect};
 use app_actions::{
     Description, Error, InvokeOptions, Match, Outcome, PassedFile, Provider1Proxy, SearchOptions,
-    parse_arguments, provider_path,
+    parse_arguments, process_outside_sandbox, provider_path,
 };
 use serde_json::Value;
 use tokio::task::JoinSet;
@@ -251,24 +251,10 @@ impl Broker {
 
 impl Caller {
     async fn admit(connection: &Connection, header: &Header<'_>) -> Result<Self, Error> {
+        let pid = process_outside_sandbox(connection, header).await?;
         let sender = header
             .sender()
             .ok_or_else(|| Error::Denied("the call has no sender".to_owned()))?;
-        let pid = DBusProxy::new(connection)
-            .await?
-            .get_connection_credentials(BusName::from(sender.clone()))
-            .await
-            .map_err(zbus::Error::from)?
-            .process_id()
-            .ok_or_else(|| Error::Denied("the caller cannot be identified".to_owned()))?;
-        // Any other answer than "no such file" may hide a sandbox.
-        let outside = std::fs::symlink_metadata(format!("/proc/{pid}/root/.flatpak-info"))
-            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
-        if !outside {
-            return Err(Error::Denied(
-                "apps in a sandbox may not use the broker".to_owned(),
-            ));
-        }
         let program = std::fs::read_link(format!("/proc/{pid}/exe")).map_or_else(
             |_| "unknown program".to_owned(),
             |path| path.display().to_string(),

@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Service
+Name=App Actions
+Name[es]=Acciones de apps
+Comment=Runs what the installed apps can do
+Comment[es]=Ejecuta lo que saben hacer las apps instaladas
+Icon=system-run
+X-KDE-PluginInfo-Name=io.github.app_actions.KRunner
+X-KDE-PluginInfo-License=MIT
+X-KDE-PluginInfo-EnabledByDefault=true
+X-Plasma-API=DBus
+X-Plasma-DBusRunner-Service=io.github.app_actions.KRunner
+X-Plasma-DBusRunner-Path=/io/github/app_actions/KRunner
+X-Plasma-Request-Actions-Once=true
+X-Plasma-Runner-Min-Letter-Count=3

@@ -1,5 +1,6 @@
-//! The broker, the example app and the MCP bridge on a private bus.
+//! The broker, the example app, the MCP bridge and the `KRunner` runner on a private bus.
 
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::OwnedFd;
@@ -15,7 +16,8 @@ use app_actions::{
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use zbus::Connection;
+use zbus::zvariant::OwnedVariant;
+use zbus::{Connection, MessageStream};
 
 const NOTES: &str = "org.example.Notes";
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -485,4 +487,112 @@ fn an_agent_finds_runs_and_cancels_actions_over_mcp() {
         }
     };
     assert_eq!(stopped["result"]["isError"], true, "{stopped}");
+}
+
+type Row = (
+    String,
+    String,
+    String,
+    i32,
+    f64,
+    HashMap<String, OwnedVariant>,
+);
+
+#[zbus::proxy(
+    interface = "org.kde.krunner1",
+    default_service = "io.github.app_actions.KRunner",
+    default_path = "/io/github/app_actions/KRunner"
+)]
+trait Runner {
+    #[zbus(name = "Match")]
+    fn rows(&self, query: &str) -> zbus::Result<Vec<Row>>;
+    fn run(&self, id: &str, button: &str) -> zbus::Result<()>;
+}
+
+async fn offered(runner: &RunnerProxy<'_>, query: &str) -> String {
+    let rows = runner.rows(query).await.unwrap();
+    let titles: Vec<String> = rows.into_iter().map(|row| row.1).collect();
+    titles.join(", ")
+}
+
+/// Stands in for the desktop: takes notifications and passes on their title and body.
+async fn show_notifications(connection: Connection, shown: mpsc::Sender<(String, String)>) {
+    type Notify = (
+        String,
+        u32,
+        String,
+        String,
+        String,
+        Vec<String>,
+        HashMap<String, OwnedVariant>,
+        i32,
+    );
+    let mut messages = MessageStream::from(&connection);
+    while let Some(Ok(call)) = messages.next().await {
+        let header = call.header();
+        if header.member().is_some_and(|member| member == "Notify") {
+            let notification: Notify = call.body().deserialize().unwrap();
+            connection.reply(&header, &1_u32).await.unwrap();
+            shown.send((notification.3, notification.4)).unwrap();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn krunner_offers_and_runs_actions_and_a_notification_tells_the_result() {
+    let mut session = Session::start(true);
+    // Started by the bus, as when KRunner sends the first search.
+    fs::write(
+        session.dir.path().join("data/services/runner.service"),
+        format!(
+            "[D-BUS Service]\nName=io.github.app_actions.KRunner\nExec={}\n",
+            env!("CARGO_BIN_EXE_app-actions-krunner")
+        ),
+    )
+    .unwrap();
+    let connection = session.connect().await;
+    zbus::fdo::DBusProxy::new(&connection)
+        .await
+        .unwrap()
+        .reload_config()
+        .await
+        .unwrap();
+    let (sender, notified) = mpsc::channel();
+    let desktop = session.connect().await;
+    desktop
+        .request_name("org.freedesktop.Notifications")
+        .await
+        .unwrap();
+    tokio::spawn(show_notifications(desktop, sender));
+    let runner = RunnerProxy::new(&connection).await.unwrap();
+
+    assert_eq!(offered(&runner, "check notes").await, "");
+    session.set_allowed("allow");
+    assert_eq!(offered(&runner, "search notes").await, "");
+    assert_eq!(offered(&runner, "import note a.txt").await, "");
+    assert_eq!(offered(&runner, "check").await, "Check Notes");
+
+    let rows = runner.rows("search notes bread").await.unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].1, "Search Notes: bread");
+    runner.run(&rows[0].0, "").await.unwrap();
+    let (summary, body) = notified.recv_timeout(PATIENCE).unwrap();
+    assert_eq!(summary, "Search Notes: bread");
+    assert!(body.contains("Buy bread"), "{body}");
+
+    let rows = runner.rows("delete note 0").await.unwrap();
+    let (caller, id) = (runner.clone(), rows[0].0.clone());
+    let deletion = tokio::spawn(async move { caller.run(&id, "").await });
+    let question = session.answer("n");
+    assert!(question.contains("“KRunner”"), "{question}");
+    deletion.await.unwrap().unwrap();
+    let (_, body) = notified.recv_timeout(PATIENCE).unwrap();
+    assert!(body.contains("did not allow"), "{body}");
+
+    session.broker.kill().unwrap();
+    session.broker.wait().unwrap();
+    assert_eq!(offered(&runner, "check").await, "");
+    runner.run(&rows[0].0, "").await.unwrap();
+    let (_, body) = notified.recv_timeout(PATIENCE).unwrap();
+    assert!(body.contains("not running"), "{body}");
 }

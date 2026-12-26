@@ -5,7 +5,7 @@ edition = "2024"
 # zbus 6 needs 1.89.
 rust-version = "1.89"
 license = "MIT"
-description = "Reference broker and MCP bridge for the App Actions draft specification"
+description = "Reference broker, MCP bridge and KRunner runner for the App Actions draft specification"
 repository = "https://github.com/app-actions/app-actions"
 publish = false
 

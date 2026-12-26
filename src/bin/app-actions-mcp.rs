@@ -6,7 +6,7 @@ use std::io::{self, Write as _};
 use std::os::fd::OwnedFd;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use app_actions::{Broker1Proxy, InvokeOptions, PassedFile, SearchOptions};
+use app_actions::{Broker1Proxy, InvokeOptions, PassedFile, SearchOptions, broker_is_missing};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -245,12 +245,11 @@ fn text<'a>(arguments: &'a Value, name: &str) -> Result<&'a str, String> {
 }
 
 fn explained(error: &app_actions::Error) -> String {
-    let text = error.to_string();
-    if text.contains("org.freedesktop.DBus.Error.ServiceUnknown") {
+    if broker_is_missing(error) {
         return "The App Actions broker is not running. Ask the person to start app-actions-broker."
             .to_owned();
     }
-    text
+    error.to_string()
 }
 
 fn structured(value: &Value) -> Value {

@@ -1,5 +1,5 @@
 {
-  description = "App Actions: reference broker and MCP bridge";
+  description = "App Actions: reference broker, MCP bridge and KRunner runner";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
@@ -21,6 +21,11 @@
           cargoLock.lockFile = ./Cargo.lock;
           # The tests start a private bus. zbus itself needs no C library.
           nativeCheckInputs = [ pkgs.dbus ];
+          postInstall = ''
+            install -Dm644 -t $out/share/krunner/dbusplugins krunner/*.desktop
+            install -Dm644 -t $out/share/dbus-1/services krunner/*.service
+            substituteInPlace $out/share/dbus-1/services/*.service --replace-fail /usr/bin $out/bin
+          '';
         };
       });
 
