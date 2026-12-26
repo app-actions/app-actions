@@ -11,7 +11,8 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use app_actions::{
-    Broker1Proxy, Error, InvokeOptions, PassedFile, Provider1Proxy, SearchOptions, provider_path,
+    Broker1Proxy, Error, InvokeOptions, Outcome, PassedFile, Provider1Proxy, SearchOptions,
+    provider_path,
 };
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -68,6 +69,10 @@ fn wait_for(lines: &mpsc::Receiver<String>, text: &str) -> String {
 
 impl Session {
     fn start(manifest_installed: bool) -> Self {
+        Self::start_in("C", manifest_installed)
+    }
+
+    fn start_in(locale: &str, manifest_installed: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
         for folder in ["applications", "app-actions", "services"] {
@@ -121,6 +126,7 @@ impl Session {
             &address,
             env!("CARGO_BIN_EXE_app-actions-broker"),
         )
+        .env("LC_ALL", locale)
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -186,6 +192,7 @@ fn passed(name: &str, file: File) -> InvokeOptions {
     InvokeOptions {
         client_name: Some("Test".into()),
         files: Some(vec![file]),
+        ..InvokeOptions::default()
     }
 }
 
@@ -351,7 +358,8 @@ async fn only_the_client_that_started_an_action_follows_and_cancels_it() {
     let first = tokio::time::timeout(PATIENCE, progress.next()).await;
     let first = first.unwrap().unwrap();
     assert_eq!(first.args().unwrap().invocation(), "1");
-    stranger.cancel("1").await.unwrap();
+    let refused = stranger.cancel("1").await;
+    assert!(matches!(refused, Err(Error::NotFound(_))), "{refused:?}");
     // Still alive after a stranger's cancellation.
     for _ in 0..3 {
         let step = tokio::time::timeout(PATIENCE, progress.next()).await;
@@ -506,6 +514,7 @@ type Row = (
 trait Runner {
     #[zbus(name = "Match")]
     fn rows(&self, query: &str) -> zbus::Result<Vec<Row>>;
+    fn set_activation_token(&self, token: &str) -> zbus::Result<()>;
     fn run(&self, id: &str, button: &str) -> zbus::Result<()>;
 }
 
@@ -595,4 +604,105 @@ async fn krunner_offers_and_runs_actions_and_a_notification_tells_the_result() {
     runner.run(&rows[0].0, "").await.unwrap();
     let (_, body) = notified.recv_timeout(PATIENCE).unwrap();
     assert!(body.contains("not running"), "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn titles_are_in_the_language_of_the_person() {
+    let mut session = Session::start_in("es_MX.UTF-8", true);
+    session.set_allowed("allow");
+    let client = session.client().await;
+    for query in ["eliminar", "delete"] {
+        let options = SearchOptions { limit: Some(1) };
+        let found = client.search(query, options).await.unwrap();
+        assert_eq!(found[0].title, "Eliminar nota", "{query}");
+        assert_eq!(found[0].app_name, "Notas");
+        assert_eq!(found[0].icon.as_deref(), Some(NOTES));
+    }
+    let described = client.describe(NOTES, "delete-note").await.unwrap();
+    assert_eq!(described.title, "Eliminar nota");
+    let deletion =
+        tokio::spawn(async move { invoke(&client, "delete-note", json!({"id": "0"})).await });
+    let question = session.answer("n");
+    assert!(question.contains("Eliminar nota"), "{question}");
+    assert!(deletion.await.unwrap().is_err());
+}
+
+/// The next call of `member`, for tests that stand in for the app.
+async fn next_call(messages: &mut MessageStream, member: &str) -> zbus::Message {
+    let wanted = async {
+        loop {
+            let message = messages.next().await.unwrap().unwrap();
+            if message.header().member().is_some_and(|name| name == member) {
+                break message;
+            }
+        }
+    };
+    tokio::time::timeout(PATIENCE, wanted).await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancellation_that_overtakes_its_invocation_is_repeated() {
+    let session = Session::start(true);
+    session.set_allowed("allow");
+    let app = session.connect().await;
+    let mut messages = MessageStream::from(&app);
+    app.request_name(NOTES).await.unwrap();
+    let client = session.client().await;
+    let caller = client.clone();
+    let check = tokio::spawn(async move { invoke(&caller, "check-notes", json!({})).await });
+    let call = next_call(&mut messages, "Invoke").await;
+    client.cancel("1").await.unwrap();
+
+    let early = next_call(&mut messages, "Cancel").await;
+    let unknown = "io.github.app_actions.Error.NotFound";
+    app.reply_error(&early.header(), unknown, &"not yet")
+        .await
+        .unwrap();
+    let again = next_call(&mut messages, "Cancel").await;
+    app.reply(&again.header(), &()).await.unwrap();
+    let cancelled = "io.github.app_actions.Error.Cancelled";
+    app.reply_error(&call.header(), cancelled, &"stopped")
+        .await
+        .unwrap();
+    let outcome = check.await.unwrap();
+    assert!(matches!(outcome, Err(Error::Cancelled(_))), "{outcome:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_activation_token_of_krunner_reaches_the_app_once() {
+    let session = Session::start(true);
+    session.set_allowed("allow");
+    let mut runner = Session::command(
+        session.dir.path(),
+        &session.address,
+        env!("CARGO_BIN_EXE_app-actions-krunner"),
+    )
+    .spawn()
+    .unwrap();
+    let app = session.connect().await;
+    let mut messages = MessageStream::from(&app);
+    app.request_name(NOTES).await.unwrap();
+    let krunner = RunnerProxy::new(&session.connect().await).await.unwrap();
+    let started = async {
+        while krunner.set_activation_token("token").await.is_err() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(PATIENCE, started).await.unwrap();
+    let id = krunner.rows("check").await.unwrap()[0].0.clone();
+    for token in [Some("token"), None] {
+        let (caller, id) = (krunner.clone(), id.clone());
+        let run = tokio::spawn(async move { caller.run(&id, "").await });
+        let call = next_call(&mut messages, "Invoke").await;
+        let body = call.body();
+        let (_, _, _, options): (String, String, String, InvokeOptions) =
+            body.deserialize().unwrap();
+        assert_eq!(options.activation_token.as_deref(), token);
+        app.reply(&call.header(), &Outcome::default())
+            .await
+            .unwrap();
+        run.await.unwrap().unwrap();
+    }
+    runner.kill().unwrap();
+    runner.wait().unwrap();
 }

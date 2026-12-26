@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 use std::{fs, io};
 
+use app_actions::locale::Locale;
 use app_actions::manifest::Manifest;
 use app_actions::{Error, PROVIDER_INTERFACE, Provider1Proxy, provider_path};
 use zbus::Connection;
@@ -17,11 +18,13 @@ const MANIFEST_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) struct App {
     pub(crate) id: String,
     pub(crate) name: String,
+    pub(crate) icon: Option<String>,
     changed: SystemTime,
 }
 
 #[derive(Debug)]
 pub(crate) struct Registry {
+    pub(crate) locale: Locale,
     data_dirs: Vec<PathBuf>,
     allowed_file: PathBuf,
     /// Manifests that came over D-Bus, with the time their desktop entry had then.
@@ -35,6 +38,7 @@ impl Registry {
             .config_home
             .ok_or_else(|| io::Error::other("neither XDG_CONFIG_HOME nor HOME is set"))?;
         Ok(Self {
+            locale: Locale::from_environment(),
             data_dirs: base.data_home.into_iter().chain(base.data_dirs).collect(),
             allowed_file: config.join("app-actions/allowed"),
             asked: Mutex::default(),
@@ -47,7 +51,7 @@ impl Registry {
             .iter()
             .map(|dir| dir.join("applications").join(format!("{app_id}.desktop")))
             .find(|path| path.is_file())
-            .and_then(|path| App::read(app_id, &path))
+            .and_then(|path| App::read(app_id, &path, &self.locale))
     }
 
     pub(crate) fn all(&self) -> Vec<App> {
@@ -157,7 +161,7 @@ fn parsed(app: &App, text: &str) -> Result<Arc<Manifest>, Error> {
 }
 
 impl App {
-    fn read(id: &str, path: &Path) -> Option<Self> {
+    fn read(id: &str, path: &Path, locale: &Locale) -> Option<Self> {
         let changed = fs::metadata(path).and_then(|data| data.modified()).ok()?;
         let text = fs::read_to_string(path).ok()?;
         let keys = desktop_entry(&text);
@@ -166,9 +170,13 @@ impl App {
             .split(';')
             .any(|interface| interface == PROVIDER_INTERFACE);
         let hidden = keys.get("Hidden") == Some(&"true");
+        let name = locale
+            .translation("Name", |key| keys.get(key).copied())
+            .or_else(|| keys.get("Name").copied());
         (offers_actions && !hidden).then(|| Self {
             id: id.to_owned(),
-            name: keys.get("Name").copied().unwrap_or(id).to_owned(),
+            name: name.unwrap_or(id).to_owned(),
+            icon: keys.get("Icon").map(|&icon| icon.to_owned()),
             changed,
         })
     }

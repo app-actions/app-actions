@@ -100,10 +100,8 @@ a notes app, with its code in [`notes.rs`](examples/notes.rs).
 
 - The broker asks on its terminal, not in a window, and cannot remember an answer.
 - It recognizes the sandbox of Flatpak, not that of Snap.
-- It does not put the person's default app first when two match equally.
 - It does not watch for installed or removed apps: `ActionsChanged` follows only
   `ManifestChanged`. Each search does read the files again.
-- It always gives titles in the language of the manifest, never a translation.
 - Neither the MCP bridge nor the KRunner runner hands over the files an action returns.
 - The KRunner runner shows no progress and cannot cancel an action.
 

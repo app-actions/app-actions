@@ -95,14 +95,23 @@ unknown `effect` as `destroy` and MUST ignore unknown fields.
   timeout of its D-Bus library.
 - `arguments` is a JSON object; an empty string stands for `{}`. The broker MUST
   send on what it parsed and showed, not the client's text, so that a repeated key
-  cannot mean one thing to the person and another to the app. The provider MUST validate it, even if the broker
-  already did.
+  cannot mean one thing to the person and another to the app. The provider MUST
+  validate it, even if the broker already did.
 - `fraction` goes from 0 to 1; a negative value means unknown.
 - After `Cancel`, a pending `Invoke` MUST still answer: with `Error.Cancelled`,
-  or with its result if it had already finished. `Cancel` of an unknown
-  invocation does nothing.
+  or with its result if it had already finished. `Cancel` of an invocation the
+  provider does not know MUST answer `Error.NotFound`; that of one it cannot stop
+  is accepted and changes nothing.
+- A provider may handle `Cancel` before the `Invoke` sent ahead of it. While that
+  `Invoke` has no answer, the broker SHOULD repeat a `Cancel` that got
+  `Error.NotFound`, with growing pauses and a limit of attempts.
 - Unknown `options` MUST be ignored. v0 defines:
   - `client-name` (`s`): the name to show for the client, which is not verified;
+  - `activation-token` (`s`): an
+    [XDG activation token](https://wayland.app/protocols/xdg-activation-v1), with
+    which the app can bring its window to the front. A client that has one, such
+    as a launcher, SHOULD send it and the broker MUST pass it on. An action that
+    opens no window ignores it;
   - `files` (`a(ssh)`): the files the action receives, as below.
 
 ### Files an action receives
@@ -150,17 +159,23 @@ on the bus name `io.github.app_actions.Broker` at `/io/github/app_actions/Broker
 | `ActionsChanged` | signal `()` |
 
 - `Search` returns `app`, `app-name`, `action`, `title` and `effect`, all `s`,
-  for allowed apps only. An empty query matches everything. The option `limit`
+  for allowed apps only, and `icon` (`s`) when the desktop entry has an `Icon`,
+  with the same value. An empty query matches everything. The option `limit`
   (`u`) caps the answer.
 - `Search` MUST return the most relevant actions first; how it ranks them is up
-  to the broker. Between apps that match equally and open the same type, the
-  person's default app goes first.
+  to the broker.
+- `app-name` and `title` are in the person's language: the broker picks the
+  translation for the locale of the session as
+  [desktop entries](https://specifications.freedesktop.org/desktop-entry-spec/latest/localized-keys.html)
+  do. The question of section 6 uses the same title. A query SHOULD also match the
+  untranslated title.
 - A bridge to a language model MUST set `limit`.
 - `Describe` adds `description`, `input` and `output`, the last two as JSON.
 - The client chooses `invocation`, unique among its own running ones. The broker
   MUST use an ID of its own towards the provider.
 - `Progress` MUST be sent only to the client that started the invocation, and
-  only that client can cancel it.
+  only that client can cancel it. `Cancel` of any other invocation MUST answer
+  `Error.NotFound`.
 - When a client leaves the bus, the broker MUST cancel its invocations.
 
 Search and description are separate so that a client with little room, such as a
@@ -176,6 +191,9 @@ language model, does not have to load every schema of every app.
   not only the name the client gave.
 - A question that is closed or cannot be shown counts as a refusal.
 - The broker MUST refuse clients in a sandbox. v0 defines no permission for them.
+- A client that runs actions for other programs over D-Bus, as one for a launcher
+  may do, MUST refuse callers in a sandbox too. The broker sees only that client,
+  so it cannot make this check.
 
 ## 7. Security
 

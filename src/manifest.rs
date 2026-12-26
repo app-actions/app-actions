@@ -1,9 +1,11 @@
 //! The list of actions an app declares.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
+
+use crate::locale::Locale;
 
 const VERSION: u32 = 0;
 const LONGEST_ID: usize = 40;
@@ -38,6 +40,9 @@ pub struct Action {
     #[serde(default = "no_arguments")]
     pub input: Value,
     pub output: Option<Value>,
+    /// The translated titles, among fields this version does not know.
+    #[serde(flatten)]
+    others: HashMap<String, Value>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -105,6 +110,14 @@ impl Manifest {
 }
 
 impl Action {
+    /// The title in the person's language, or the untranslated one.
+    #[must_use]
+    pub fn title_in(&self, locale: &Locale) -> &str {
+        locale
+            .translation("title", |key| self.others.get(key)?.as_str())
+            .unwrap_or(&self.title)
+    }
+
     /// The names of the arguments that take a file.
     pub fn file_arguments(&self) -> impl Iterator<Item = &str> {
         self.input["properties"]

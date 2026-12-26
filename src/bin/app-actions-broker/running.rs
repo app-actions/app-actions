@@ -67,8 +67,9 @@ impl Running {
         })
     }
 
-    pub(crate) fn cancel(&self, client: &str, invocation: &str) {
-        self.cancel_where(|(owner, name)| owner.as_str() == client && name == invocation);
+    /// Whether the client had such an invocation.
+    pub(crate) fn cancel(&self, client: &str, invocation: &str) -> bool {
+        self.cancel_where(|(owner, name)| owner.as_str() == client && name == invocation)
     }
 
     pub(crate) fn cancel_all_of(&self, client: &str) {
@@ -90,12 +91,15 @@ impl Running {
             .map(|(key, _)| key.clone())
     }
 
-    fn cancel_where(&self, chosen: impl Fn(&Key) -> bool) {
+    fn cancel_where(&self, chosen: impl Fn(&Key) -> bool) -> bool {
+        let mut any = false;
         for (key, call) in &self.state().calls {
             if chosen(key) {
                 call.cancel.notify_one();
+                any = true;
             }
         }
+        any
     }
 
     fn state(&self) -> MutexGuard<'_, State> {

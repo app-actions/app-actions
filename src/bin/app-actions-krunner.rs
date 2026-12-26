@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::error::Error as StdError;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use app_actions::{
     Broker1Proxy, Error, InvokeOptions, Match, Outcome, SearchOptions, broker_is_missing,
@@ -37,6 +38,7 @@ struct Choice {
     action: String,
     arguments: Value,
     title: String,
+    icon: String,
 }
 
 #[zbus::proxy(
@@ -66,6 +68,8 @@ struct Runner {
     broker: Broker1Proxy<'static>,
     notifications: NotificationsProxy<'static>,
     invocations: AtomicU64,
+    /// For the next action that runs.
+    activation_token: Mutex<Option<String>>,
 }
 
 #[tokio::main]
@@ -75,6 +79,7 @@ async fn main() -> Result<(), Box<dyn StdError>> {
         broker: Broker1Proxy::new(&connection).await?,
         notifications: NotificationsProxy::new(&connection).await?,
         invocations: AtomicU64::default(),
+        activation_token: Mutex::default(),
     };
     let mut messages = MessageStream::from(&connection);
     connection.object_server().at(PATH, runner).await?;
@@ -121,6 +126,11 @@ impl Runner {
         Ok(rows.await.into_iter().flatten().collect())
     }
 
+    /// `KRunner` calls it just before `Run`, on Wayland.
+    fn set_activation_token(&self, token: String) {
+        *self.token() = Some(token);
+    }
+
     #[zbus(name = "Run")]
     async fn run(
         &self,
@@ -130,6 +140,8 @@ impl Runner {
         button: &str,
     ) -> Result<(), Error> {
         process_outside_sandbox(connection, &header).await?;
+        // After that wait: the token is a message of its own, handled at the same time.
+        let activation_token = self.token().take();
         if !button.is_empty() {
             return Err(Error::InvalidArguments(format!("no button “{button}”")));
         }
@@ -138,6 +150,7 @@ impl Runner {
         let invocation = self.invocations.fetch_add(1, Ordering::Relaxed).to_string();
         let options = InvokeOptions {
             client_name: Some("KRunner".to_owned()),
+            activation_token,
             files: None,
         };
         let outcome = self
@@ -157,7 +170,7 @@ impl Runner {
                 .notify(
                     "App Actions",
                     0,
-                    &choice.app,
+                    &choice.icon,
                     &choice.title,
                     &body,
                     &[],
@@ -174,6 +187,14 @@ impl Runner {
     /// Called when a search ends.
     #[expect(clippy::unused_self, reason = "zbus calls methods on the object")]
     fn teardown(&self) {}
+}
+
+impl Runner {
+    fn token(&self) -> std::sync::MutexGuard<'_, Option<String>> {
+        self.activation_token
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// Whether every word typed starts a word of the app's name or of the title.
@@ -216,14 +237,15 @@ fn row(query: &str, found: &Match, input: &Value) -> Option<Row> {
     } else {
         found.app_name.clone()
     };
+    let icon = found.icon.clone().unwrap_or_else(|| found.app.clone());
     let choice = Choice {
         app: found.app.clone(),
         action: found.action.clone(),
         arguments,
         title: title.clone(),
+        icon: icon.clone(),
     };
     let id = serde_json::to_string(&choice).ok()?;
-    let icon = found.app.clone();
     Some((id, title, icon, MODERATE, relevance, Properties { subtext }))
 }
 
@@ -274,6 +296,7 @@ mod tests {
             action: "a".to_owned(),
             title: title.to_owned(),
             effect: "read".to_owned(),
+            icon: None,
         }
     }
 

@@ -1,5 +1,6 @@
 //! Types of the App Actions draft shared by the broker, its clients and providers.
 
+pub mod locale;
 pub mod manifest;
 
 use std::io;
@@ -33,6 +34,8 @@ pub enum Error {
 #[zbus(signature = "a{sv}", rename_all = "kebab-case")]
 pub struct InvokeOptions {
     pub client_name: Option<String>,
+    /// Lets the app bring its window to the front.
+    pub activation_token: Option<String>,
     pub files: Option<Vec<PassedFile>>,
 }
 
@@ -58,6 +61,8 @@ pub struct Match {
     pub action: String,
     pub title: String,
     pub effect: String,
+    /// As in the desktop entry: a name in the icon theme or an absolute path.
+    pub icon: Option<String>,
 }
 
 #[derive(Debug, SerializeDict, DeserializeDict, Type)]

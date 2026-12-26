@@ -69,9 +69,10 @@ impl Notes {
         invocation: &str,
     ) -> Result<(), Error> {
         require_broker(connection, &header).await?;
-        if let Some(cancel) = locked(&self.running).get(invocation) {
-            cancel.notify_one();
-        }
+        locked(&self.running)
+            .get(invocation)
+            .ok_or_else(|| Error::NotFound(format!("“{invocation}” is not running")))?
+            .notify_one();
         Ok(())
     }
 

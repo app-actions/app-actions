@@ -1,10 +1,13 @@
 //! `io.github.app_actions.Broker1`.
 
+use std::convert::Infallible;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
+use app_actions::locale::Locale;
 use app_actions::manifest::{Action, Effect};
 use app_actions::{
     Description, Error, InvokeOptions, Match, Outcome, PassedFile, Provider1Proxy, SearchOptions,
@@ -14,7 +17,7 @@ use serde_json::Value;
 use tokio::task::JoinSet;
 use zbus::fdo::DBusProxy;
 use zbus::message::Header;
-use zbus::names::{BusName, OwnedUniqueName, WellKnownName};
+use zbus::names::{BusName, WellKnownName};
 use zbus::object_server::SignalEmitter;
 use zbus::{Connection, interface};
 
@@ -22,6 +25,9 @@ use crate::consent::{Consent, Question};
 use crate::registry::{App, Registry};
 use crate::running::{Running, Started};
 
+/// How often a cancellation is repeated to an app that does not know the invocation yet.
+const CANCEL_ATTEMPTS: u32 = 6;
+const CANCEL_PAUSE: Duration = Duration::from_millis(50);
 const UNNAMED_CLIENT: &str = "An app without a name";
 
 #[derive(Debug)]
@@ -32,7 +38,6 @@ pub(crate) struct Broker {
 }
 
 struct Caller {
-    name: OwnedUniqueName,
     process: String,
 }
 
@@ -73,8 +78,8 @@ impl Broker {
         for (app, manifest) in manifests.join_all().await {
             match manifest {
                 Ok(manifest) => ranked.extend(manifest.actions.iter().filter_map(|action| {
-                    let score = relevance(&words, &app, action)?;
-                    Some((score, matched(&app, action)))
+                    let score = relevance(&words, &app, action, &self.registry.locale)?;
+                    Some((score, matched(&app, action, &self.registry.locale)))
                 })),
                 Err(error) => eprintln!("{} is left out: {error}", app.id),
             }
@@ -111,7 +116,7 @@ impl Broker {
             app: app.id.clone(),
             app_name: app.name.clone(),
             action: action.id.clone(),
-            title: action.title.clone(),
+            title: action.title_in(&self.registry.locale).to_owned(),
             effect: action.effect.as_str().to_owned(),
             description: action.description.clone(),
             input: action.input.to_string(),
@@ -134,11 +139,15 @@ impl Broker {
         arguments: &str,
         options: InvokeOptions,
     ) -> Result<Outcome, Error> {
-        let caller = Caller::admit(connection, &header).await?;
+        let sender = header
+            .sender()
+            .ok_or_else(|| Error::Denied("the call has no sender".to_owned()))?;
+        // Before any wait, so that a cancellation sent right after finds it.
         let started = self
             .running
-            .start(caller.name.clone(), invocation)
+            .start(sender.clone().into(), invocation)
             .ok_or_else(|| Error::InvalidArguments(format!("“{invocation}” is already running")))?;
+        let caller = Caller::admit(connection, &header).await?;
         let arguments = parse_arguments(arguments)?;
         let files = options.files.unwrap_or_default();
         let request = Request {
@@ -159,6 +168,7 @@ impl Broker {
         let arguments = arguments.to_string();
         let sent = InvokeOptions {
             client_name: options.client_name,
+            activation_token: options.activation_token,
             files: (!files.is_empty()).then_some(files),
         };
         let mut answer = std::pin::pin!(provider.invoke(&started.id, action, &arguments, sent));
@@ -166,19 +176,30 @@ impl Broker {
             outcome = &mut answer => return outcome,
             () = started.cancel.notified() => {}
         }
-        if let Err(error) = provider.cancel(&started.id).await {
-            eprintln!("{app} did not take the cancellation: {error}");
+        let cancellation = async {
+            if let Err(error) = cancel_in(&provider, &started.id).await {
+                eprintln!("{app} did not take the cancellation: {error}");
+            }
+            std::future::pending::<Infallible>().await
+        };
+        tokio::select! {
+            outcome = &mut answer => outcome,
+            never = cancellation => match never {},
         }
-        answer.await
     }
 
     #[expect(
         clippy::needless_pass_by_value,
         reason = "zbus hands the header over by value"
     )]
-    fn cancel(&self, #[zbus(header)] header: Header<'_>, invocation: &str) {
-        if let Some(sender) = header.sender() {
-            self.running.cancel(sender.as_str(), invocation);
+    fn cancel(&self, #[zbus(header)] header: Header<'_>, invocation: &str) -> Result<(), Error> {
+        let known = header
+            .sender()
+            .is_some_and(|sender| self.running.cancel(sender.as_str(), invocation));
+        if known {
+            Ok(())
+        } else {
+            Err(Error::NotFound(format!("“{invocation}” is not running")))
         }
     }
 
@@ -214,7 +235,7 @@ impl Broker {
                 client: request.client_name,
                 process: &caller.process,
                 app: &app.name,
-                action: &action.title,
+                action: action.title_in(&self.registry.locale),
                 arguments: request.arguments,
                 files: request
                     .files
@@ -226,7 +247,8 @@ impl Broker {
             if !self.consent.ask(&question).await {
                 return Err(Error::Denied(format!(
                     "the person did not allow “{}” in {}",
-                    action.title, app.name
+                    action.title_in(&self.registry.locale),
+                    app.name
                 )));
             }
         }
@@ -252,15 +274,11 @@ impl Broker {
 impl Caller {
     async fn admit(connection: &Connection, header: &Header<'_>) -> Result<Self, Error> {
         let pid = process_outside_sandbox(connection, header).await?;
-        let sender = header
-            .sender()
-            .ok_or_else(|| Error::Denied("the call has no sender".to_owned()))?;
         let program = std::fs::read_link(format!("/proc/{pid}/exe")).map_or_else(
             |_| "unknown program".to_owned(),
             |path| path.display().to_string(),
         );
         Ok(Self {
-            name: sender.clone().into(),
             process: format!("{program}, process {pid}"),
         })
     }
@@ -270,19 +288,34 @@ fn unknown(app: &App, action: &str) -> Error {
     Error::NotFound(format!("{} has no action “{action}”", app.name))
 }
 
-fn matched(app: &App, action: &Action) -> Match {
+/// The app handles messages in any order, so the cancellation may arrive before the call.
+async fn cancel_in(provider: &Provider1Proxy<'_>, id: &str) -> Result<(), Error> {
+    let mut pause = CANCEL_PAUSE;
+    for _ in 1..CANCEL_ATTEMPTS {
+        match provider.cancel(id).await {
+            Err(Error::NotFound(_)) => {}
+            answer => return answer,
+        }
+        tokio::time::sleep(pause).await;
+        pause *= 2;
+    }
+    provider.cancel(id).await
+}
+
+fn matched(app: &App, action: &Action, locale: &Locale) -> Match {
     Match {
         app: app.id.clone(),
         app_name: app.name.clone(),
         action: action.id.clone(),
-        title: action.title.clone(),
+        title: action.title_in(locale).to_owned(),
         effect: action.effect.as_str().to_owned(),
+        icon: app.icon.clone(),
     }
 }
 
-/// `None` when no word of the query appears. A title weighs more than a description.
-fn relevance(words: &[String], app: &App, action: &Action) -> Option<usize> {
-    let title = format!("{} {}", app.name, action.title).to_lowercase();
+/// `None` when no word of the query appears. The untranslated title counts too. A title weighs more than a description.
+fn relevance(words: &[String], app: &App, action: &Action, locale: &Locale) -> Option<usize> {
+    let title = format!("{} {} {}", app.name, action.title_in(locale), action.title).to_lowercase();
     let description = action.description.to_lowercase();
     let score = words
         .iter()
