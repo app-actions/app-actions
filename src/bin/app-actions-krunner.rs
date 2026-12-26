@@ -106,7 +106,12 @@ struct Runner {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn StdError>> {
-    let connection = Connection::session().await?;
+    // The builder waits until the connection listens. Without an object it would not, and
+    // the call the bus starts this program for could be lost.
+    let connection = zbus::connection::Builder::session()
+        .serve_at("/", zbus::fdo::ObjectManager)
+        .build()
+        .await?;
     let runner = Runner {
         broker: Broker1Proxy::new(&connection).await?,
         notifications: NotificationsProxy::new(&connection).await?,

@@ -68,7 +68,12 @@ async fn forget(app: &str) -> Result<(), Box<dyn Error>> {
 async fn serve(registry: Registry, terminal_only: bool) -> Result<(), Box<dyn Error>> {
     let registry = Arc::new(registry);
     let running = Arc::new(Running::default());
-    let connection = Connection::session().await?;
+    // The builder waits until the connection listens. Without an object it would not, and
+    // the call the bus starts this program for could be lost.
+    let connection = zbus::connection::Builder::session()
+        .serve_at("/", zbus::fdo::ObjectManager)
+        .build()
+        .await?;
     let broker = Broker {
         registry: Arc::clone(&registry),
         running: Arc::clone(&running),

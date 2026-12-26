@@ -26,7 +26,7 @@ allow_attributes_without_reason = "deny"
 default = ["programs"]
 # The broker, the MCP bridge, the KRunner runner and the example, which run on tokio.
 # Without it the library brings no async runtime: the app picks one in its own zbus.
-programs = ["dep:futures-util", "dep:rustix", "dep:tokio", "zbus/tokio"]
+programs = ["dep:futures-util", "dep:rustix", "dep:tokio", "zbus/object-manager", "zbus/tokio"]
 
 [dependencies]
 futures-util = { version = "0.3.34", optional = true }
