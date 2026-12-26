@@ -43,7 +43,7 @@ jobs:
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: >
           nix shell --inputs-from . nixpkgs#flatpak nixpkgs#patchelf -c
-          nix develop -c cargo test --locked --test session -- --ignored
+          nix develop -c cargo test --locked --examples --test session -- --ignored
 
   package:
     runs-on: ubuntu-latest
