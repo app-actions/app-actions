@@ -141,6 +141,11 @@ app-actions = { git = "https://github.com/app-actions/app-actions", default-feat
 zbus = "6.8"                    # its own runtime, or features = ["tokio"]
 ```
 
+A bus name has one owner. If a library of the app already takes the app ID, as GApplication
+does and some notification libraries do to serve `org.freedesktop.Application`, serve the
+actions on that same connection, or take the name before the library. Otherwise callers get
+`UnknownInterface`.
+
 A Flatpak app also needs `--talk-name=io.github.app_actions.Broker` in its `finish-args`.
 Flatpak does not export the manifest, so the app has to answer `GetManifest`; the broker
 starts it once to ask, after the person allows it.
