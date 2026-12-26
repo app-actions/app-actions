@@ -41,6 +41,8 @@ pub(crate) struct Registry {
     pub(crate) locale: Locale,
     data_dirs: Vec<PathBuf>,
     allowed_file: PathBuf,
+    /// The apps the person said no to or turned off.
+    refused_file: PathBuf,
     asked: Mutex<HashMap<String, Asked>>,
 }
 
@@ -54,6 +56,7 @@ impl Registry {
             locale: Locale::from_environment(),
             data_dirs: base.data_home.into_iter().chain(base.data_dirs).collect(),
             allowed_file: config.join("app-actions/allowed"),
+            refused_file: config.join("app-actions/refused"),
             asked: Mutex::default(),
         })
     }
@@ -83,27 +86,27 @@ impl Registry {
     }
 
     pub(crate) fn allowed(&self) -> io::Result<BTreeSet<String>> {
-        match fs::read_to_string(&self.allowed_file) {
-            Ok(text) => Ok(text.lines().map(str::to_owned).collect()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(BTreeSet::new()),
-            Err(error) => Err(error),
-        }
+        listed(&self.allowed_file)
     }
 
+    pub(crate) fn refused(&self) -> io::Result<BTreeSet<String>> {
+        listed(&self.refused_file)
+    }
+
+    /// Keeps what the person chose, yes or no.
     pub(crate) fn set_allowed(&self, app_id: &str, allow: bool) -> io::Result<()> {
-        let mut allowed = self.allowed()?;
-        if allow {
-            allowed.insert(app_id.to_owned());
-        } else {
-            allowed.remove(app_id);
+        for (file, listed_there) in [(&self.allowed_file, allow), (&self.refused_file, !allow)] {
+            let mut apps = listed(file)?;
+            let changed = if listed_there {
+                apps.insert(app_id.to_owned())
+            } else {
+                apps.remove(app_id)
+            };
+            if changed {
+                write_list(file, apps)?;
+            }
         }
-        if let Some(dir) = self.allowed_file.parent() {
-            fs::create_dir_all(dir)?;
-        }
-        let text = allowed.into_iter().collect::<Vec<_>>().join("\n") + "\n";
-        let written = self.allowed_file.with_extension("new");
-        fs::write(&written, text)?;
-        fs::rename(written, &self.allowed_file)
+        Ok(())
     }
 
     /// The app and whether the person allows it.
@@ -209,6 +212,24 @@ impl Registry {
     fn asked(&self) -> std::sync::MutexGuard<'_, HashMap<String, Asked>> {
         self.asked.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+fn listed(file: &Path) -> io::Result<BTreeSet<String>> {
+    match fs::read_to_string(file) {
+        Ok(text) => Ok(text.lines().map(str::to_owned).collect()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+        Err(error) => Err(error),
+    }
+}
+
+fn write_list(file: &Path, apps: BTreeSet<String>) -> io::Result<()> {
+    if let Some(dir) = file.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let text: String = apps.into_iter().map(|app| app + "\n").collect();
+    let written = file.with_extension("new");
+    fs::write(&written, text)?;
+    fs::rename(written, file)
 }
 
 fn parsed(app: &App, text: &str) -> Result<Arc<Manifest>, Error> {

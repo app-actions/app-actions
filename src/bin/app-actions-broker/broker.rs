@@ -13,10 +13,14 @@ use app_actions::{
     Description, Error, InvokeOptions, MOST_FILES, Match, Outcome, PassedFile, Provider1Proxy,
     SearchOptions, parse_arguments, process_outside_sandbox,
 };
+use futures_util::StreamExt;
 use rustix::fs::{FileType, OFlags};
 use serde_json::Value;
+use tokio::sync::Mutex;
 use tokio::task::JoinSet;
+use zbus::fdo::DBusProxy;
 use zbus::message::Header;
+use zbus::names::BusName;
 use zbus::object_server::SignalEmitter;
 use zbus::{Connection, interface};
 
@@ -35,6 +39,8 @@ pub(crate) struct Broker {
     pub(crate) registry: Arc<Registry>,
     pub(crate) running: Arc<Running>,
     pub(crate) consent: Consent,
+    /// One search at a time asks whether to allow an app.
+    pub(crate) offering: Mutex<()>,
 }
 
 struct Caller {
@@ -60,52 +66,30 @@ impl Broker {
         query: &str,
         options: SearchOptions,
     ) -> Result<Vec<Match>, Error> {
-        Caller::admit(connection, &header).await?;
-        let allowed = self
-            .registry
-            .allowed()
-            .map_err(|error| Error::Failed(format!("the permissions cannot be read: {error}")))?;
-        let mut manifests = JoinSet::new();
-        let apps = self.registry.all();
-        for app in apps {
-            let allowed = allowed.contains(&app.id);
-            if !allowed && options.not_allowed != Some(true) {
-                continue;
-            }
-            let (registry, connection) = (Arc::clone(&self.registry), connection.clone());
-            manifests.spawn(async move {
-                // An app that is not allowed is never started.
-                let manifest = if allowed {
-                    Some(registry.manifest(&connection, &app).await)
-                } else {
-                    registry.installed_manifest(&app)
-                };
-                (app, allowed, manifest)
-            });
-        }
+        let caller = Caller::admit(connection, &header).await?;
         let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
-        let mut ranked = Vec::new();
-        for (app, allowed, manifest) in manifests.join_all().await {
-            match manifest {
-                None => {}
-                Some(Ok(manifest)) => ranked.extend(manifest.actions.iter().filter_map(|action| {
-                    let score = relevance(&words, &app, action, &self.registry.locale)?;
-                    Some((score, self.matched(&app, allowed, action, &options)))
-                })),
-                Some(Err(error)) => eprintln!("{} is left out: {error}", app.id),
+        let shows_all = options.not_allowed == Some(true);
+        let may_ask = !shows_all && options.ask == Some(true);
+        let mut found = self
+            .find(connection, &words, &options, shows_all || may_ask)
+            .await?;
+        if may_ask {
+            if let Some(offer) = self.worth_offering(&found)?
+                && self
+                    .offer(connection, &header, &caller, query, &options, offer)
+                    .await?
+            {
+                found = self.find(connection, &words, &options, false).await?;
             }
+            found.retain(|found| found.action.allowed);
         }
-        ranked.sort_by(|(a, left), (b, right)| {
-            b.cmp(a)
-                .then_with(|| (&left.app, &left.action).cmp(&(&right.app, &right.action)))
-        });
         let limit = options.limit.map_or(usize::MAX, |limit| {
             usize::try_from(limit).unwrap_or(usize::MAX)
         });
-        Ok(ranked
+        Ok(found
             .into_iter()
             .take(limit)
-            .map(|(_, action)| action)
+            .map(|found| found.action)
             .collect())
     }
 
@@ -257,7 +241,146 @@ impl Broker {
     }
 }
 
+/// An action that answers a search.
+struct Found {
+    relevance: Relevance,
+    action: Match,
+}
+
 impl Broker {
+    /// The actions that match, the most relevant first.
+    async fn find(
+        &self,
+        connection: &Connection,
+        words: &[String],
+        options: &SearchOptions,
+        not_allowed_too: bool,
+    ) -> Result<Vec<Found>, Error> {
+        let allowed = self
+            .registry
+            .allowed()
+            .map_err(|error| unreadable(&error))?;
+        let mut manifests = JoinSet::new();
+        for app in self.registry.all() {
+            let allowed = allowed.contains(&app.id);
+            if !allowed && !not_allowed_too {
+                continue;
+            }
+            let (registry, connection) = (Arc::clone(&self.registry), connection.clone());
+            manifests.spawn(async move {
+                // An app that is not allowed is never started.
+                let manifest = if allowed {
+                    Some(registry.manifest(&connection, &app).await)
+                } else {
+                    registry.installed_manifest(&app)
+                };
+                (app, allowed, manifest)
+            });
+        }
+        let mut found = Vec::new();
+        for (app, allowed, manifest) in manifests.join_all().await {
+            match manifest {
+                None => {}
+                Some(Ok(manifest)) => found.extend(manifest.actions.iter().filter_map(|action| {
+                    Some(Found {
+                        relevance: Relevance::of(words, &app, action, &self.registry.locale)?,
+                        action: self.matched(&app, allowed, action, options),
+                    })
+                })),
+                Some(Err(error)) => eprintln!("{} is left out: {error}", app.id),
+            }
+        }
+        found.sort_by(|a, b| {
+            b.relevance.score.cmp(&a.relevance.score).then_with(|| {
+                (&a.action.app, &a.action.action).cmp(&(&b.action.app, &b.action.action))
+            })
+        });
+        Ok(found)
+    }
+
+    /// The action of an app the person has not decided on, when it fits better than every
+    /// allowed one.
+    fn worth_offering<'a>(&self, found: &'a [Found]) -> Result<Option<&'a Match>, Error> {
+        let refused = self
+            .registry
+            .refused()
+            .map_err(|error| unreadable(&error))?;
+        let best_allowed = found
+            .iter()
+            .filter(|found| found.action.allowed)
+            .map(|found| found.relevance.fit)
+            .max()
+            .unwrap_or_default();
+        let mut offer: Option<&Found> = None;
+        for candidate in found {
+            if !candidate.action.allowed
+                && candidate.relevance.in_title
+                && candidate.relevance.fit > offer.map_or(best_allowed, |best| best.relevance.fit)
+                && !refused.contains(&candidate.action.app)
+            {
+                offer = Some(candidate);
+            }
+        }
+        Ok(offer.map(|found| &found.action))
+    }
+
+    /// Asks whether to allow the app of `offer`, and keeps the answer. Says whether it is
+    /// allowed now.
+    async fn offer(
+        &self,
+        connection: &Connection,
+        header: &Header<'_>,
+        caller: &Caller,
+        query: &str,
+        options: &SearchOptions,
+        offer: &Match,
+    ) -> Result<bool, Error> {
+        let left = departure(connection, header).await?;
+        let asked = async {
+            let _turn = self.offering.lock().await;
+            // Another search may have asked the same while this one waited.
+            if self.registry.installed(&offer.app)?.1 {
+                return Ok(true);
+            }
+            let refused = self
+                .registry
+                .refused()
+                .map_err(|error| unreadable(&error))?;
+            if refused.contains(&offer.app) {
+                return Ok(false);
+            }
+            let question = Question {
+                client: options.client_name.as_deref().unwrap_or(UNNAMED_CLIENT),
+                process: &caller.process(),
+                app_id: &offer.app,
+                app: &offer.app_name,
+                about: About::Found {
+                    title: &offer.title,
+                    query,
+                },
+            };
+            let answer = self.consent.ask(&question, false).await;
+            self.decided(&offer.app, answer)
+        };
+        tokio::select! {
+            allowed = asked => allowed,
+            () = left => Ok(false),
+        }
+    }
+
+    /// Keeps the answer about an app. Says whether it is allowed now.
+    fn decided(&self, app: &str, answer: Answer) -> Result<bool, Error> {
+        let allowed = match answer {
+            Answer::Unanswered => return Ok(false),
+            Answer::No => false,
+            Answer::Once | Answer::Always => true,
+        };
+        self.registry
+            .set_allowed(app, allowed)
+            .map_err(|error| Error::Failed(format!("the permission was not saved: {error}")))?;
+        Ok(allowed)
+    }
+
     /// Asks whether to allow an app the first time a client uses it.
     async fn allowed_app(&self, caller: &Caller, request: &Request<'_>) -> Result<App, Error> {
         let (app, allowed) = self.registry.installed(request.app)?;
@@ -271,13 +394,12 @@ impl Broker {
             app: &app.name,
             about: About::App,
         };
-        if self.consent.ask(&question, false).await == Answer::No {
-            return Err(not_allowed(&app));
+        let answer = self.consent.ask(&question, false).await;
+        if self.decided(&app.id, answer)? {
+            Ok(app)
+        } else {
+            Err(not_allowed(&app))
         }
-        self.registry
-            .set_allowed(&app.id, true)
-            .map_err(|error| Error::Failed(format!("the permission was not saved: {error}")))?;
-        Ok(app)
     }
 
     /// Asks before an action that may destroy something or receives a file.
@@ -324,7 +446,7 @@ impl Broker {
                     eprintln!("the answer was not remembered: {error}");
                 }
             }
-            Answer::No => {
+            Answer::No | Answer::Unanswered => {
                 return Err(Error::Denied(format!(
                     "the person did not allow “{title}” in {}",
                     app.name
@@ -395,15 +517,67 @@ fn not_allowed(app: &App) -> Error {
     ))
 }
 
-/// `None` when no word of the query appears. The untranslated title counts too. A title weighs more than a description.
-fn relevance(words: &[String], app: &App, action: &Action, locale: &Locale) -> Option<usize> {
-    let title = format!("{} {} {}", app.name, action.title_in(locale), action.title).to_lowercase();
-    let description = action.description.to_lowercase();
-    let score = words
-        .iter()
-        .map(|word| 3 * usize::from(title.contains(word)) + usize::from(description.contains(word)))
-        .sum();
-    (words.is_empty() || score > 0).then_some(score)
+fn unreadable(error: &io::Error) -> Error {
+    Error::Failed(format!("the permissions cannot be read: {error}"))
+}
+
+/// Ends when the caller leaves the bus.
+async fn departure(
+    connection: &Connection,
+    header: &Header<'_>,
+) -> Result<impl Future<Output = ()> + use<>, Error> {
+    let caller = header
+        .sender()
+        .ok_or_else(|| Error::Failed("the call has no sender".to_owned()))?
+        .to_owned();
+    let bus = DBusProxy::new(connection).await?;
+    let mut changes = bus
+        .receive_name_owner_changed_with_args(&[(0, caller.as_str())])
+        .await?;
+    let here = bus.name_has_owner(BusName::Unique(caller)).await;
+    let here = here.map_err(zbus::Error::from)?;
+    Ok(async move {
+        if here {
+            changes.next().await;
+        }
+    })
+}
+
+/// How well an action answers a search.
+struct Relevance {
+    /// Orders the results.
+    score: usize,
+    /// The score without the words that are too short to mean something.
+    fit: usize,
+    /// A word of the title starts with one of the words that count for `fit`.
+    in_title: bool,
+}
+
+impl Relevance {
+    const SHORTEST_WORD: usize = 3;
+
+    /// `None` when no word of the query appears. The untranslated title counts too. A
+    /// title weighs more than a description.
+    fn of(words: &[String], app: &App, action: &Action, locale: &Locale) -> Option<Self> {
+        let title =
+            format!("{} {} {}", app.name, action.title_in(locale), action.title).to_lowercase();
+        let description = action.description.to_lowercase();
+        let points = |word: &String| {
+            3 * usize::from(title.contains(word)) + usize::from(description.contains(word))
+        };
+        let score = words.iter().map(points).sum();
+        let telling = || {
+            words
+                .iter()
+                .filter(|word| word.chars().count() >= Self::SHORTEST_WORD)
+        };
+        (words.is_empty() || score > 0).then(|| Self {
+            score,
+            fit: telling().map(points).sum(),
+            in_title: telling()
+                .any(|word| title.split_whitespace().any(|part| part.starts_with(word))),
+        })
+    }
 }
 
 fn check_files(action: &Action, arguments: &Value, files: &[PassedFile]) -> Result<(), Error> {

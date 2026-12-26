@@ -60,6 +60,10 @@ pub struct SearchOptions {
     pub details: Option<bool>,
     /// Also the actions of apps the person has not allowed yet.
     pub not_allowed: Option<bool>,
+    /// Lets the broker ask the person to allow an app that fits better than the allowed ones.
+    pub ask: Option<bool>,
+    /// Shown in that question.
+    pub client_name: Option<String>,
 }
 
 #[derive(Debug, SerializeDict, DeserializeDict, Type)]

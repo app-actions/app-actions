@@ -17,6 +17,8 @@ use crate::portal;
 /// Enough to recognize a value without pushing the buttons out of the screen.
 const LONGEST_VALUE: usize = 300;
 const MOST_LINES: usize = 12;
+const WHAT_ALLOWING_DOES: &str = "Every program will be able to run its actions. You are still \
+asked before one that may lose data and before the app gets a file.";
 
 pub(crate) struct Question<'a> {
     pub(crate) client: &'a str,
@@ -29,6 +31,8 @@ pub(crate) struct Question<'a> {
 pub(crate) enum About<'a> {
     /// Whether the app may offer its actions at all.
     App,
+    /// The same, because one of its actions fits what a client looks for.
+    Found { title: &'a str, query: &'a str },
     Action {
         title: &'a str,
         arguments: &'a Value,
@@ -39,6 +43,9 @@ pub(crate) enum About<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Answer {
     No,
+    /// There was no way to ask, or the question went away. It counts as a refusal of this
+    /// call and says nothing about the next one.
+    Unanswered,
     Once,
     Always,
 }
@@ -96,7 +103,7 @@ impl Consent {
             return terminal.ask(question, offer_to_remember).await;
         }
         eprintln!("refused, there is no way to ask: {}", question.summary());
-        Answer::No
+        Answer::Unanswered
     }
 }
 
@@ -139,7 +146,7 @@ impl Terminal {
         // What was typed before the question is not an answer to it.
         if let Err(error) = self.forget_typed(&mut lines).await {
             eprintln!("refused, the terminal cannot be read: {error}");
-            return Answer::No;
+            return Answer::Unanswered;
         }
         let answers = if offer_to_remember {
             "y/N/always"
@@ -157,6 +164,7 @@ impl Terminal {
         match answer.as_deref().map(str::trim) {
             Some("y" | "yes") => Answer::Once,
             Some("always") if offer_to_remember => Answer::Always,
+            None => Answer::Unanswered,
             _ => Answer::No,
         }
     }
@@ -212,6 +220,12 @@ impl Question<'_> {
         let (client, app) = (shown(self.client), shown(self.app));
         match self.about {
             About::App => format!("“{client}” wants to use {app}, which is not allowed yet"),
+            About::Found { title, .. } => {
+                format!(
+                    "“{client}” is looking for something {app} can do: “{}”",
+                    shown(title)
+                )
+            }
             About::Action { title, .. } => {
                 format!("“{client}” wants to run “{}” in {app}", shown(title))
             }
@@ -222,11 +236,17 @@ impl Question<'_> {
         let mut lines = vec![format!("Program: {}", shown(self.process))];
         let mut most_lines = MOST_LINES;
         match &self.about {
-            About::App => lines.push(
-                "Every program will be able to run its actions. You are still asked before one \
-                 that may lose data and before the app gets a file."
+            About::App => lines.push(WHAT_ALLOWING_DOES.to_owned()),
+            About::Found { query, .. } => lines.extend([
+                format!("It searched for: {}", shown(query)),
+                format!(
+                    "{} is not allowed yet. {WHAT_ALLOWING_DOES}",
+                    shown(self.app)
+                ),
+                "If you do not allow it, the program does not learn that you have it, and no \
+                 search asks you again."
                     .to_owned(),
-            ),
+            ]),
             About::Action {
                 arguments, files, ..
             } => {

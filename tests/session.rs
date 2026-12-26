@@ -17,6 +17,7 @@ use app_actions::{
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio::task::JoinHandle;
 use zbus::names::MemberName;
 use zbus::zvariant::OwnedVariant;
 use zbus::{Connection, MessageStream, ObjectPath, OwnedObjectPath};
@@ -233,7 +234,7 @@ async fn an_app_is_off_until_the_person_allows_it() {
     let options = SearchOptions {
         not_allowed: Some(true),
         details: Some(true),
-        limit: None,
+        ..SearchOptions::default()
     };
     let found = client.search("delete", options).await.unwrap();
     assert!(!found[0].allowed);
@@ -270,6 +271,91 @@ async fn an_app_is_off_until_the_person_allows_it() {
     session.set_allowed("disallow");
     let refused = client.describe(NOTES, "search-notes").await;
     assert!(matches!(refused, Err(Error::Denied(_))), "{refused:?}");
+}
+
+async fn look_for(client: &Broker1Proxy<'_>, query: &str) -> usize {
+    let options = SearchOptions {
+        ask: Some(true),
+        client_name: Some("agent".to_owned()),
+        ..SearchOptions::default()
+    };
+    client.search(query, options).await.unwrap().len()
+}
+
+fn looking_for(client: &Broker1Proxy<'static>, query: &'static str) -> JoinHandle<usize> {
+    let client = client.clone();
+    tokio::spawn(async move { look_for(&client, query).await })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_search_asks_once_to_allow_an_app_that_fits() {
+    let mut session = Session::start(true);
+    let client = session.client().await;
+    // Nothing to look for, words that say nothing, and one only in descriptions.
+    for query in ["", "a to", "cannot"] {
+        let options = SearchOptions {
+            not_allowed: Some(true),
+            ..SearchOptions::default()
+        };
+        assert!(!client.search(query, options).await.unwrap().is_empty());
+        assert_eq!(look_for(&client, query).await, 0, "{query}");
+    }
+
+    let leaving = session.client().await;
+    let search = looking_for(&leaving, "import");
+    wait_for(&session.shown, "Allow?");
+    leaving.inner().connection().clone().close().await.unwrap();
+    wait_for(&session.shown, "withdrawn");
+    search.abort();
+
+    // Both searches wait for one answer. Leaving was not one.
+    let searches = [
+        looking_for(&client, "import"),
+        looking_for(&client, "import"),
+    ];
+    let question = session.answer("n");
+    for part in ["“agent”", "“Import Notes”", "It searched for: import"] {
+        assert!(question.contains(part), "{question}");
+    }
+    for search in searches {
+        assert_eq!(search.await.unwrap(), 0);
+    }
+    assert_eq!(look_for(&client, "import").await, 0);
+
+    // Running an action still asks, and a yes there counts for searches.
+    let caller = client.clone();
+    let run = tokio::spawn(async move { invoke(&caller, "export-notes", json!({})).await });
+    session.answer("y");
+    run.await.unwrap().unwrap();
+    assert!(look_for(&client, "import").await > 0);
+    session.set_allowed("disallow");
+    assert_eq!(look_for(&client, "import").await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_search_asks_only_about_an_app_better_than_the_allowed_ones() {
+    let mut session = Session::start(true);
+    session.set_allowed("allow");
+    let data = session.dir.path().join("data");
+    fs::write(
+        data.join("applications/org.example.Share.desktop"),
+        "[Desktop Entry]\nName=Share\nImplements=io.github.app_actions.Provider1;\n",
+    )
+    .unwrap();
+    let manifest = json!({"version": 0, "actions": [{"id": "send", "title": "Send Notes to Phone",
+        "description": "Sends.", "effect": "write", "input": {"type": "object"}}]});
+    fs::write(
+        data.join("app-actions/org.example.Share.json"),
+        manifest.to_string(),
+    )
+    .unwrap();
+    let client = session.client().await;
+    assert!(look_for(&client, "import notes").await > 0);
+    let before = look_for(&client, "notes").await;
+    let search = looking_for(&client, "send notes to phone");
+    let question = session.answer("y");
+    assert!(question.contains("Share can do"), "{question}");
+    assert_eq!(search.await.unwrap(), before + 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -537,7 +623,6 @@ impl Drop for Agent {
 #[test]
 fn an_agent_finds_runs_and_cancels_actions_over_mcp() {
     let mut session = Session::start(true);
-    session.set_allowed("allow");
     let received = session.dir.path().join("cache/app-actions/files");
     fs::create_dir_all(&received).unwrap();
     let old = File::create(received.join("old.txt")).unwrap();
@@ -554,6 +639,8 @@ fn an_agent_finds_runs_and_cancels_actions_over_mcp() {
     assert_eq!(agent.next()["result"]["tools"].as_array().unwrap().len(), 3);
 
     agent.call(2, "search_actions", &json!({"query": "import"}));
+    let question = session.answer("y");
+    assert!(question.contains("“agent”"), "{question}");
     let found = agent.next();
     let first = &found["result"]["structuredContent"]["actions"][0];
     assert_eq!(first["action"], "import-notes", "{found}");

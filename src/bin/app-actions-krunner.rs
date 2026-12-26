@@ -149,6 +149,7 @@ impl Runner {
             details: Some(true),
             not_allowed: Some(true),
             limit: None,
+            ..SearchOptions::default()
         };
         let found = match self.broker.search(query, options).await {
             Ok(found) => found,

@@ -12,6 +12,7 @@ use crate::registry::group;
 
 const ACCESS: &str = "org.freedesktop.impl.portal.Access";
 const GRANTED: u32 = 0;
+const REFUSED: u32 = 1;
 const REMEMBER: &str = "remember";
 /// The GTK dialog takes its title as a format string, so no text of others goes there.
 const TITLE: &str = "Allow this?";
@@ -152,7 +153,8 @@ pub(crate) async fn ask(
     Ok(match (response, remember && offer_to_remember) {
         (GRANTED, true) => Answer::Always,
         (GRANTED, false) => Answer::Once,
-        _ => Answer::No,
+        (REFUSED, _) => Answer::No,
+        _ => Answer::Unanswered,
     })
 }
 

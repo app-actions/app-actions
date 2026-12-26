@@ -70,9 +70,11 @@ target/debug/app-actions-broker list          # also: allow <app-id>, disallow <
 
 `Search` shows only the apps you have allowed, so here it comes after the first `Invoke`.
 
-The first action of an app that is not allowed asks whether to allow it.
-`app-actions-broker disallow` turns the app off and forgets what you chose not to be
-asked again.
+The first action of an app that is not allowed asks whether to allow it. So does the
+search of an AI agent, when an app that is off fits better than the allowed ones: the agent
+sees the app only if you say yes, and after a no its searches do not ask again.
+`app-actions-broker disallow` turns the app off in the same way and forgets what you chose
+not to be asked again.
 
 The broker asks in the permission dialog of the desktop's portals: GTK, GNOME, KDE and
 COSMIC have one, and `portals.conf` chooses which. Where there is none it asks on its

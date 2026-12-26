@@ -35,10 +35,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         [] => serve(registry, false),
         ["--terminal"] => serve(registry, true),
         ["list"] => {
-            let allowed = registry.allowed()?;
+            let (allowed, refused) = (registry.allowed()?, registry.refused()?);
             for app in registry.all() {
                 let state = if allowed.contains(&app.id) {
                     "allowed"
+                } else if refused.contains(&app.id) {
+                    "refused"
                 } else {
                     "off"
                 };
@@ -78,6 +80,7 @@ async fn serve(registry: Registry, terminal_only: bool) -> Result<(), Box<dyn Er
         registry: Arc::clone(&registry),
         running: Arc::clone(&running),
         consent: Consent::new(connection.clone(), terminal_only)?,
+        offering: tokio::sync::Mutex::default(),
     };
     connection.object_server().at(BROKER_PATH, broker).await?;
     let progress = provider_signals(&connection, "Progress").await?;

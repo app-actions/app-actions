@@ -144,6 +144,8 @@ impl Bridge {
             .min(MOST_RESULTS);
         let options = SearchOptions {
             limit: Some(limit),
+            ask: Some(true),
+            client_name: self.client.get().cloned(),
             ..SearchOptions::default()
         };
         let query = arguments["query"].as_str().unwrap_or_default();
@@ -376,7 +378,7 @@ fn tools() -> Value {
     json!({"tools": [
         {
             "name": "search_actions",
-            "description": "Finds actions the installed apps offer, the most relevant first.",
+            "description": "Finds actions of the apps the person allows, the most relevant first. Search for what the person wants to do; they may be asked to allow an app that can do it.",
             "inputSchema": {"type": "object", "properties": {
                 "query": {"type": "string", "description": "Words to look for; empty lists everything"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": MOST_RESULTS, "default": DEFAULT_LIMIT},

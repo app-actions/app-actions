@@ -212,6 +212,11 @@ A broker SHOULD install a D-Bus service file, so that the first client starts it
     client where the person chooses, such as a launcher. The broker MUST take them
     only from installed manifests, without starting the app. A bridge to a
     language model MUST NOT set it.
+- With the option `ask` (`b`, false by default) the broker MAY ask the person, before it
+  answers, to allow an app that is off and whose actions fit the query. It is for a
+  client that must not see such apps, as a bridge to a language model, and has no effect
+  with `not-allowed`. `client-name` (`s`) is the name to show in the question. The answer
+  may take as long as the person does. [Section 6](#6-permissions) has the rules.
 - Each action also has `allowed` (`b`), whether its app is allowed.
 - `Search` MUST return the most relevant actions first; how it ranks them is up
   to the broker.
@@ -237,6 +242,15 @@ language model, does not have to load every schema of every app.
 - An app MUST be off until the person allows it. When a client invokes an action
   of an app that is off, the broker MAY ask whether to allow the app, showing the
   client and the app, and MUST refuse with `Error.Denied` otherwise.
+- When a search asks to allow an app (`ask`), the broker:
+  - MUST choose the app only from installed manifests, without starting it, and only
+    when it fits the query better than every allowed app;
+  - MUST ask about one app at most in each search, and none when the query is empty;
+  - MUST show the client, the app, the action that fits and the query;
+  - MUST NOT ask about an app the person has refused or turned off, until the person
+    allows it in another way. A question that nobody answered is not a refusal;
+  - MUST answer as if the app were not installed when it is not allowed, and MUST NOT
+    tell the client that it asked.
 - The broker MUST ask before a `destroy` action, showing the client, the app, the
   action's title and its arguments. A question MAY shorten what is too long to fit,
   if it says so.
@@ -268,6 +282,8 @@ language model, does not have to load every schema of every app.
 - **Search ranking can be gamed.** An app may fill its description with keywords
   to receive data meant for another. The broker SHOULD weigh titles over
   descriptions.
+- **A search that asks can hint at an app.** The client may guess from the delay that the
+  person was asked, but not about which app.
 - **A descriptor fixes which file is passed, not its content**, which may change
   after the person allows it.
 - **Open for reading does not mean protected from writing.** On Linux a process can
