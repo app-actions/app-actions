@@ -11,8 +11,8 @@ use std::sync::mpsc;
 use std::time::{Duration, SystemTime};
 
 use app_actions::{
-    Broker1Proxy, Error, InvokeOptions, Outcome, PassedFile, Provider1Proxy, SearchOptions,
-    provider_path,
+    Broker1Proxy, Error, InvokeOptions, MOST_FILES, Outcome, PassedFile, Provider1Proxy,
+    SearchOptions, provider_path,
 };
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -327,12 +327,12 @@ async fn a_file_reaches_the_app_only_after_the_person_sees_its_real_path() {
     let caller = client.clone();
     let file = File::open(&path).unwrap();
     let import = tokio::spawn(async move {
-        let arguments = json!({"file": "holiday.txt"}).to_string();
+        let arguments = json!({"files": ["holiday.txt"]}).to_string();
         caller
             .invoke(
                 "1",
                 NOTES,
-                "import-note",
+                "import-notes",
                 &arguments,
                 passed("holiday.txt", file),
             )
@@ -346,6 +346,42 @@ async fn a_file_reaches_the_app_only_after_the_person_sees_its_real_path() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_action_gets_a_list_of_files_in_order_and_the_person_sees_them_all() {
+    let mut session = Session::start(true);
+    session.set_allowed("allow");
+    let client = session.client().await;
+    let names: Vec<String> = (0..MOST_FILES).map(|n| format!("{n}.txt")).collect();
+    let mut options = InvokeOptions::default();
+    // Passed in the opposite order: only the list says which goes first.
+    let files = names.iter().rev().map(|name| {
+        let file = File::open(session.file(name, &format!("plan {name}"))).unwrap();
+        (
+            name.clone(),
+            "text/plain".to_owned(),
+            OwnedFd::from(file).into(),
+        )
+    });
+    options.files = Some(files.collect());
+    let (caller, given) = (client.clone(), json!({"files": names}).to_string());
+    let import = tokio::spawn(async move {
+        caller
+            .invoke("1", NOTES, "import-notes", &given, options)
+            .await
+    });
+    let question = session.answer("y");
+    for name in &names {
+        assert!(question.contains(&format!("File {name}: /")), "{question}");
+    }
+    assert_eq!(
+        import.await.unwrap().unwrap().text.unwrap(),
+        "Imported 16 notes"
+    );
+    let found = invoke(&client, "search-notes", json!({"query": "plan"})).await;
+    let expected: Vec<_> = names.iter().map(|name| format!("plan {name}")).collect();
+    assert!(found.unwrap().contains(&expected.join("\n")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_file_that_is_writable_missing_or_unasked_for_is_refused() {
     let session = Session::start(true);
     session.set_allowed("allow");
@@ -354,15 +390,19 @@ async fn a_file_that_is_writable_missing_or_unasked_for_is_refused() {
     let writable = File::options().read(true).write(true).open(&path).unwrap();
     let readable = || File::open(&path).unwrap();
     for (action, arguments, options) in [
-        ("import-note", json!({"file": "n"}), passed("n", writable)),
         (
-            "import-note",
-            json!({"file": "n"}),
+            "import-notes",
+            json!({"files": ["n"]}),
+            passed("n", writable),
+        ),
+        (
+            "import-notes",
+            json!({"files": ["n"]}),
             InvokeOptions::default(),
         ),
         (
-            "import-note",
-            json!({"file": "other"}),
+            "import-notes",
+            json!({"files": ["other"]}),
             passed("n", readable()),
         ),
         (
@@ -516,19 +556,32 @@ fn an_agent_finds_runs_and_cancels_actions_over_mcp() {
     agent.call(2, "search_actions", &json!({"query": "import"}));
     let found = agent.next();
     let first = &found["result"]["structuredContent"]["actions"][0];
-    assert_eq!(first["action"], "import-note", "{found}");
+    assert_eq!(first["action"], "import-notes", "{found}");
 
     let path = session.file("list.txt", "Milk and eggs");
     agent.call(
         3,
         "run_action",
-        &json!({"app": NOTES, "action": "import-note", "arguments": {"file": "list"},
+        &json!({"app": NOTES, "action": "import-notes", "arguments": {"files": ["list"]},
             "files": {"list": path}}),
     );
     let question = session.answer("y");
     assert!(question.contains("“agent”"), "{question}");
     let imported = agent.next();
     assert_eq!(imported["result"]["isError"], false, "{imported}");
+
+    // One more would make the bus disconnect the bridge.
+    let many: serde_json::Map<_, _> = (0..=MOST_FILES)
+        .map(|n| (n.to_string(), json!(path)))
+        .collect();
+    let names: Vec<_> = many.keys().collect();
+    agent.call(
+        6,
+        "run_action",
+        &json!({"app": NOTES, "action": "import-notes", "arguments": {"files": names}, "files": many}),
+    );
+    let refused = agent.next();
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
 
     agent.call(
         5,
@@ -1271,9 +1324,9 @@ async fn a_flatpak_app_offers_actions_and_a_sandboxed_client_is_refused() {
     let file = File::open(&path).unwrap();
     let caller = client.clone();
     let import = tokio::spawn(async move {
-        let arguments = json!({"file": "list"}).to_string();
+        let arguments = json!({"files": ["list"]}).to_string();
         caller
-            .invoke("1", NOTES, "import-note", &arguments, passed("list", file))
+            .invoke("1", NOTES, "import-notes", &arguments, passed("list", file))
             .await
     });
     let question = session.answer("y");
@@ -1284,9 +1337,7 @@ async fn a_flatpak_app_offers_actions_and_a_sandboxed_client_is_refused() {
         .await
         .unwrap();
     let folder = session.dir.path().join("saved");
-    let saved = app_actions::files::save(exported.files.unwrap(), folder)
-        .await
-        .unwrap();
+    let saved = app_actions::files::save(exported.files.unwrap(), &folder).unwrap();
     let text = fs::read_to_string(&saved[0]).unwrap();
     assert_eq!(text, "Buy bread\nCall Ana\nMilk and eggs\n");
 

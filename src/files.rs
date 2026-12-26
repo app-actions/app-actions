@@ -24,18 +24,15 @@ pub struct SaveError {
 
 /// Copies every file into `folder` and returns the paths, or leaves none of them.
 ///
+/// It blocks while it copies: in async code, call it where the runtime lets a task block.
+///
 /// A copy never replaces a file, is readable only by its owner and cannot be executed.
 ///
 /// # Errors
 ///
 /// When the folder or a copy cannot be written, or the files are too large.
-pub async fn save(files: Vec<PassedFile>, folder: PathBuf) -> Result<Vec<PathBuf>, SaveError> {
-    tokio::task::spawn_blocking(move || save_within(files, &folder, MOST_BYTES))
-        .await
-        .map_err(|error| SaveError {
-            name: "files".to_owned(),
-            source: error.into(),
-        })?
+pub fn save(files: Vec<PassedFile>, folder: &Path) -> Result<Vec<PathBuf>, SaveError> {
+    save_within(files, folder, MOST_BYTES)
 }
 
 fn save_within(

@@ -120,16 +120,28 @@ unknown `effect` as `destroy` and MUST ignore unknown fields.
 
 ### Files an action receives
 
-An argument that is a file is a top-level property of `input` of type `string`
-with `"format": "file"`. Its
-value is the name of one entry of `files`: name, media type and read-only file
-descriptor. Names are unique in a call.
+An argument that takes files is a top-level property of `input`, in one of two forms:
+
+```json
+"cover":  {"type": "string", "format": "file"}
+"photos": {"type": "array", "items": {"type": "string", "format": "file"}}
+```
+
+The value of the first is the name of one entry of `files`, and that of the second is a
+list of such names, in the order the app gets them; `minItems` and `maxItems` limit it.
+An entry of `files` is a name, a media type and a read-only file descriptor. Names are
+unique in a call. `"format": "file"` anywhere else in `input` has no meaning.
 
 - A client MUST NOT pass a path in place of a file, and a provider MUST NOT open
   a path found in such an argument.
-- The broker MUST refuse with `Error.InvalidArguments` a file argument with no
-  entry, an entry no argument names, and a descriptor that is open for writing or
-  is not a regular file open for reading.
+- The broker MUST refuse with `Error.InvalidArguments` a name with no entry, an entry
+  no argument names, and a descriptor that is open for writing or is not a regular
+  file open for reading.
+- A call carries at most 16 files, whatever the number of arguments, and so does a
+  result. The reference bus disconnects, with no error, who sends a message with
+  [more descriptors](https://dbus.freedesktop.org/doc/dbus-daemon.1.html). A client
+  MUST check it before the call, and the broker MUST refuse more than 16.
+- A folder is not a file, and v0 has no way to pass one.
 - A bridge that takes paths, as one for MCP does, MUST open them with no more
   access than its client has. When the client is in a sandbox and the bridge is
   not, the bridge MUST accept only folders the person has chosen.
@@ -155,6 +167,8 @@ the file as soon as it has that descriptor.
   descriptor is open for writing or is not a regular file open for reading: a pipe
   could keep the client waiting for ever. The message SHOULD say that the action
   ended, since what it changed stays changed.
+- An app with more than 16 files to return SHOULD return the first ones and say in
+  `text` how many it left out.
 - The name is a suggestion of the app, and may repeat. A client that saves the file
   MUST NOT use it as a path, MUST NOT replace a file that exists or follow a link in
   its place, and SHOULD drop what hides the file or misleads the person, such as a
@@ -230,7 +244,8 @@ language model, does not have to load every schema of every app.
   same action from the same client, and the person MUST be able to take it back.
 - The broker MUST also ask before it hands a file to an app, whatever the
   `effect`, and show the file's path as the system reports it for the descriptor,
-  not only the name the client gave. This answer MUST NOT be remembered.
+  not only the name the client gave. It MUST show every file, however many. This answer
+  MUST NOT be remembered.
 - A question that is closed or cannot be shown counts as a refusal.
 - How the broker asks is up to it. On a desktop with portals it can use the dialog
   of `org.freedesktop.impl.portal.Access`. Text that comes from the client or the

@@ -56,7 +56,7 @@ impl Notes {
         match action {
             "search-notes" => Ok(self.search(text(&arguments, "query")?)),
             "delete-note" => self.delete(text(&arguments, "id")?),
-            "import-note" => self.import(text(&arguments, "file")?, options),
+            "import-notes" => self.import(&arguments, options),
             "export-notes" => self.export(),
             "check-notes" => self.check(&emitter, invocation).await,
             _ => Err(Error::NotFound(format!("no action “{action}”"))),
@@ -124,20 +124,33 @@ impl Notes {
         Ok(said(format!("Deleted “{note}”")))
     }
 
-    fn import(&self, name: &str, options: InvokeOptions) -> Result<Outcome, Error> {
-        let (_, _, file) = options
+    fn import(&self, arguments: &Value, options: InvokeOptions) -> Result<Outcome, Error> {
+        let names = arguments["files"]
+            .as_array()
+            .filter(|names| !names.is_empty())
+            .ok_or_else(|| Error::InvalidArguments("“files” is missing".to_owned()))?;
+        let mut passed: HashMap<String, zbus::OwnedFd> = options
             .files
             .into_iter()
             .flatten()
-            .find(|(passed, _, _)| passed == name)
-            .ok_or_else(|| Error::InvalidArguments(format!("no file “{name}”")))?;
-        let mut note = String::new();
-        File::from(OwnedFd::from(file))
-            .take(LONGEST_NOTE)
-            .read_to_string(&mut note)
-            .map_err(|error| Error::Failed(error.to_string()))?;
-        locked(&self.notes).push(note);
-        Ok(said("Imported".to_owned()))
+            .map(|(name, _, file)| (name, file))
+            .collect();
+        let mut imported = Vec::new();
+        for name in names {
+            let file = name
+                .as_str()
+                .and_then(|name| passed.remove(name))
+                .ok_or_else(|| Error::InvalidArguments(format!("no file {name}")))?;
+            let mut note = String::new();
+            File::from(OwnedFd::from(file))
+                .take(LONGEST_NOTE)
+                .read_to_string(&mut note)
+                .map_err(|error| Error::Failed(format!("{name}: {error}")))?;
+            imported.push(note);
+        }
+        let count = imported.len();
+        locked(&self.notes).extend(imported);
+        Ok(said(format!("Imported {count} notes")))
     }
 
     fn export(&self) -> Result<Outcome, Error> {

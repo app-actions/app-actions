@@ -22,15 +22,41 @@ dbg_macro = "deny"
 todo = "warn"
 allow_attributes_without_reason = "deny"
 
+[features]
+default = ["programs"]
+# The broker, the MCP bridge, the KRunner runner and the example, which run on tokio.
+# Without it the library brings no async runtime: the app picks one in its own zbus.
+programs = ["dep:futures-util", "dep:rustix", "dep:tokio", "zbus/tokio"]
+
 [dependencies]
-futures-util = "0.3.34"
-rustix = { version = "1.1.7", features = ["fs"] }
+futures-util = { version = "0.3.34", optional = true }
+rustix = { version = "1.1.7", features = ["fs"], optional = true }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 thiserror = "2.0.24"
-tokio = { version = "1.55.0", default-features = false, features = ["rt-multi-thread", "macros", "sync", "time", "io-std", "io-util"] }
+tokio = { version = "1.55.0", default-features = false, features = ["rt-multi-thread", "macros", "sync", "time", "io-std", "io-util"], optional = true }
 xdg = "3.0.0"
-zbus = { version = "6.8.0", default-features = false, features = ["tokio", "proxy", "service"] }
+zbus = { version = "6.8.0", default-features = false, features = ["proxy", "service"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"
+
+[[bin]]
+name = "app-actions-broker"
+required-features = ["programs"]
+
+[[bin]]
+name = "app-actions-krunner"
+required-features = ["programs"]
+
+[[bin]]
+name = "app-actions-mcp"
+required-features = ["programs"]
+
+[[example]]
+name = "notes"
+required-features = ["programs"]
+
+[[test]]
+name = "session"
+required-features = ["programs"]

@@ -162,6 +162,7 @@ impl Question<'_> {
 
     pub(crate) fn details(&self) -> String {
         let mut lines = vec![format!("Program: {}", shown(self.process))];
+        let mut most_lines = MOST_LINES;
         match &self.about {
             About::App => lines.push(
                 "Every program will be able to run its actions. You are still asked before one \
@@ -175,6 +176,7 @@ impl Question<'_> {
                 lines.extend(files.iter().map(|(name, path)| {
                     format!("File {}: {}", shown(name), shown(&path.to_string_lossy()))
                 }));
+                most_lines = most_lines.max(lines.len());
                 let arguments = arguments.as_object().into_iter().flatten();
                 lines.extend(arguments.map(|(name, value)| {
                     format!("{}: {}", shown(name), shown(&value.to_string()))
@@ -183,10 +185,10 @@ impl Question<'_> {
         }
         if let Some(hidden) = lines
             .len()
-            .checked_sub(MOST_LINES)
+            .checked_sub(most_lines)
             .filter(|hidden| *hidden > 0)
         {
-            lines.truncate(MOST_LINES);
+            lines.truncate(most_lines);
             lines.push(format!("… and {hidden} more, not shown here"));
         }
         lines.join("\n")
@@ -262,5 +264,8 @@ mod tests {
             details.ends_with("… and 41 more, not shown here"),
             "{details}"
         );
+        let files = (0..20).map(|_| ("f", PathBuf::from("/secret"))).collect();
+        let details = question(&arguments, files).details();
+        assert_eq!(details.matches("/secret").count(), 20, "{details}");
     }
 }

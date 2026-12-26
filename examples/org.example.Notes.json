@@ -41,21 +41,26 @@
       }
     },
     {
-      "id": "import-note",
-      "title": "Import Note",
-      "title[es]": "Importar nota",
-      "description": "Adds a note with the text of a UTF-8 file of at most 1 MiB.",
+      "id": "import-notes",
+      "title": "Import Notes",
+      "title[es]": "Importar notas",
+      "description": "Adds a note for each file, with its text: UTF-8 and at most 1 MiB. Adds none when one of them cannot be read.",
       "effect": "change",
       "input": {
         "type": "object",
         "properties": {
-          "file": {
-            "type": "string",
-            "format": "file"
+          "files": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "file"
+            },
+            "minItems": 1,
+            "maxItems": 16
           }
         },
         "required": [
-          "file"
+          "files"
         ],
         "additionalProperties": false
       }

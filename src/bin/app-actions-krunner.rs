@@ -198,7 +198,7 @@ impl Runner {
         let (told, saved) = match outcome {
             Ok(mut outcome) => {
                 let returned = outcome.files.take().unwrap_or_default();
-                let (note, saved) = kept(returned).await;
+                let (note, saved) = kept(returned);
                 let text = outcome.text.or(outcome.data);
                 let lines: Vec<String> = text.into_iter().chain(note).collect();
                 ((!lines.is_empty()).then(|| lines.join("\n")), saved)
@@ -266,7 +266,7 @@ impl Runner {
 }
 
 /// Saves the files of a result and says where.
-async fn kept(returned: Vec<PassedFile>) -> (Option<String>, Vec<PathBuf>) {
+fn kept(returned: Vec<PassedFile>) -> (Option<String>, Vec<PathBuf>) {
     if returned.is_empty() {
         return (None, Vec::new());
     }
@@ -274,7 +274,7 @@ async fn kept(returned: Vec<PassedFile>) -> (Option<String>, Vec<PathBuf>) {
         let note = "The files were not saved: there is no home folder.";
         return (Some(note.to_owned()), Vec::new());
     };
-    match files::save(returned, folder.clone()).await {
+    match tokio::task::block_in_place(|| files::save(returned, &folder)) {
         Ok(saved) => {
             let names: Vec<_> = saved
                 .iter()

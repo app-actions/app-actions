@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use app_actions::{
-    Broker1Proxy, InvokeOptions, PassedFile, SearchOptions, broker_is_missing, files,
+    Broker1Proxy, InvokeOptions, MOST_FILES, PassedFile, SearchOptions, broker_is_missing, files,
 };
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -186,6 +186,12 @@ impl Bridge {
                 .ok_or_else(|| format!("the path of “{name}” is not text"))?;
             files.push(opened(name, path)?);
         }
+        if files.len() > MOST_FILES {
+            return Err(format!(
+                "a call takes at most {MOST_FILES} files, and this one has {}",
+                files.len()
+            ));
+        }
         let given = match &arguments["arguments"] {
             Value::Null => String::new(),
             given => given.to_string(),
@@ -212,7 +218,7 @@ impl Bridge {
         let returned = outcome.files.unwrap_or_default();
         let has_files = !returned.is_empty();
         if has_files {
-            content.extend(handed_over(returned).await);
+            content.extend(handed_over(returned));
         }
         let content: Vec<Value> = content
             .into_iter()
@@ -290,11 +296,11 @@ fn received() -> Option<PathBuf> {
 }
 
 /// Says where each file is. The action is done, so a failure here does not undo it.
-async fn handed_over(returned: Vec<PassedFile>) -> Vec<String> {
+fn handed_over(returned: Vec<PassedFile>) -> Vec<String> {
     let Some(folder) = received() else {
         return vec!["The files were not saved: there is no home folder.".to_owned()];
     };
-    match files::save(returned, folder).await {
+    match tokio::task::block_in_place(|| files::save(returned, &folder)) {
         Ok(paths) => paths
             .iter()
             .map(|path| {
@@ -365,7 +371,7 @@ fn tools() -> Value {
     run["files"] = json!({
         "type": "object",
         "additionalProperties": {"type": "string"},
-        "description": "Paths of the files to pass, by name. An argument with format “file” takes one of these names, never a path. The person is asked before the app gets them.",
+        "description": format!("Paths of the files to pass, by name. At most {MOST_FILES}. An argument with format “file” takes one of these names, never a path, and a list of them takes several. The person is asked before the app gets them."),
     });
     json!({"tools": [
         {

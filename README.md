@@ -106,7 +106,7 @@ Files that an action returns are saved in your downloads folder, never over anot
 file. The notification says where and has a button to open them, through the desktop's
 portals.
 
-KRunner has a single line to write in, so an action that requires a file or more than one
+KRunner has a single line to write in, so an action that requires files or more than one
 argument does not appear.
 
 ## Add actions to an app
@@ -114,6 +114,14 @@ argument does not appear.
 Install a manifest, a D-Bus service file and one more key in the desktop entry, and
 serve `io.github.app_actions.Provider1`. [`examples/`](examples) has all of them for
 a notes app, with its code in [`notes.rs`](examples/notes.rs).
+
+In Rust, the library has the types, the check of who calls and nothing of an async
+runtime when its default feature is off. The app chooses one in its own `zbus`:
+
+```toml
+app-actions = { git = "https://github.com/app-actions/app-actions", default-features = false }
+zbus = "6.8"                    # its own runtime, or features = ["tokio"]
+```
 
 A Flatpak app also needs `--talk-name=io.github.app_actions.Broker` in its `finish-args`.
 Flatpak does not export the manifest, so the app has to answer `GetManifest`; the broker

@@ -118,15 +118,38 @@ impl Action {
             .unwrap_or(&self.title)
     }
 
-    /// The names of the arguments that take a file.
-    pub fn file_arguments(&self) -> impl Iterator<Item = &str> {
-        self.input["properties"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .filter(|(_, schema)| schema["format"] == "file")
-            .map(|(name, _)| name.as_str())
+    /// The names of files in `arguments`, from every argument that takes one or a list.
+    ///
+    /// # Errors
+    ///
+    /// Says which argument has something else.
+    pub fn files_in<'a>(&self, arguments: &'a Value) -> Result<Vec<&'a str>, String> {
+        let mut names = Vec::new();
+        for (argument, schema) in self.input["properties"].as_object().into_iter().flatten() {
+            let given = &arguments[argument];
+            if given.is_null() {
+                continue;
+            }
+            if is_file(schema) {
+                names.push(
+                    given
+                        .as_str()
+                        .ok_or_else(|| format!("“{argument}” takes the name of a file"))?,
+                );
+            } else if schema["type"] == "array" && is_file(&schema["items"]) {
+                let list = given
+                    .as_array()
+                    .and_then(|list| list.iter().map(Value::as_str).collect::<Option<Vec<_>>>())
+                    .ok_or_else(|| format!("“{argument}” takes a list of names of files"))?;
+                names.extend(list);
+            }
+        }
+        Ok(names)
     }
+}
+
+fn is_file(schema: &Value) -> bool {
+    schema["format"] == "file"
 }
 
 fn valid_id(id: &str) -> bool {
@@ -166,6 +189,31 @@ mod tests {
         for id in ["", "1a", "-a", "A", "a_b", "a/b", &"a".repeat(41)] {
             let action = json!({"id": id, "title": "", "description": ""});
             assert!(with_action(&action).is_err(), "{id}");
+        }
+    }
+
+    #[test]
+    fn files_are_found_alone_and_in_lists() {
+        let file = json!({"type": "string", "format": "file"});
+        let action = json!({"id": "a", "title": "", "description": "", "input": {
+            "type": "object", "properties": {
+                "cover": file, "photos": {"type": "array", "items": file},
+                "tags": {"type": "array", "items": {"type": "string"}}}}});
+        let manifest = with_action(&action).unwrap();
+        let files = |arguments: &Value| {
+            manifest.actions[0]
+                .files_in(arguments)
+                .map(|names| names.join(" "))
+        };
+        let all = json!({"cover": "a", "photos": ["c", "b"], "tags": ["x"]});
+        assert_eq!(files(&all).unwrap(), "a c b");
+        assert_eq!(files(&json!({"photos": []})).unwrap(), "");
+        for wrong in [
+            json!({"cover": ["a"]}),
+            json!({"photos": "a"}),
+            json!({"photos": ["a", 1]}),
+        ] {
+            assert!(files(&wrong).is_err(), "{wrong}");
         }
     }
 

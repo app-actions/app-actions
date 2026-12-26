@@ -10,8 +10,8 @@ use std::time::Duration;
 use app_actions::locale::Locale;
 use app_actions::manifest::{Action, Effect};
 use app_actions::{
-    Description, Error, InvokeOptions, Match, Outcome, PassedFile, Provider1Proxy, SearchOptions,
-    parse_arguments, process_outside_sandbox,
+    Description, Error, InvokeOptions, MOST_FILES, Match, Outcome, PassedFile, Provider1Proxy,
+    SearchOptions, parse_arguments, process_outside_sandbox,
 };
 use rustix::fs::{FileType, OFlags};
 use serde_json::Value;
@@ -407,18 +407,9 @@ fn relevance(words: &[String], app: &App, action: &Action, locale: &Locale) -> O
 }
 
 fn check_files(action: &Action, arguments: &Value, files: &[PassedFile]) -> Result<(), Error> {
-    let mut expected = Vec::new();
-    for argument in action.file_arguments() {
-        match &arguments[argument] {
-            Value::Null => {}
-            Value::String(name) => expected.push(name.as_str()),
-            _ => {
-                return Err(Error::InvalidArguments(format!(
-                    "“{argument}” takes the name of a file"
-                )));
-            }
-        }
-    }
+    let mut expected = action
+        .files_in(arguments)
+        .map_err(Error::InvalidArguments)?;
     let mut passed: Vec<&str> = files.iter().map(|(name, _, _)| name.as_str()).collect();
     passed.sort_unstable();
     if passed.windows(2).any(|pair| pair[0] == pair[1]) {
@@ -448,6 +439,12 @@ fn checked(outcome: Outcome) -> Result<Outcome, Error> {
 
 /// Only regular files open for reading and nothing else may pass, in either direction.
 fn check_descriptors(files: &[PassedFile]) -> Result<(), String> {
+    if files.len() > MOST_FILES {
+        return Err(format!(
+            "there are {} files and the most is {MOST_FILES}",
+            files.len()
+        ));
+    }
     for (name, _, file) in files {
         let failed = |error: rustix::io::Errno| format!("“{name}”: {error}");
         let flags = rustix::fs::fcntl_getfl(file.as_fd()).map_err(failed)?;

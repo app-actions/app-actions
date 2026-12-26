@@ -16,6 +16,10 @@ pub const BROKER_NAME: &str = "io.github.app_actions.Broker";
 pub const BROKER_PATH: &str = "/io/github/app_actions/Broker";
 pub const PROVIDER_INTERFACE: &str = "io.github.app_actions.Provider1";
 
+/// Files of one call or one result. `dbus-daemon` disconnects who sends a message with
+/// more descriptors.
+pub const MOST_FILES: usize = 16;
+
 /// Name, media type and descriptor open for reading.
 pub type PassedFile = (String, String, OwnedFd);
 
