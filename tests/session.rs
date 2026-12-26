@@ -11,16 +11,18 @@ use std::sync::mpsc;
 use std::time::{Duration, SystemTime};
 
 use app_actions::{
-    Broker1Proxy, Error, InvokeOptions, MOST_FILES, Outcome, PassedFile, Provider1Proxy,
-    SearchOptions, provider_path,
+    BROKER_NAME, BROKER_PATH, Broker1Proxy, Error, InvokeOptions, MOST_FILES, Outcome,
+    PROVIDER_INTERFACE, PassedFile, Provider1Proxy, SearchOptions, provider_path,
 };
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::task::JoinHandle;
+use zbus::fdo::IntrospectableProxy;
 use zbus::names::MemberName;
 use zbus::zvariant::OwnedVariant;
 use zbus::{Connection, MessageStream, ObjectPath, OwnedObjectPath};
+use zbus_xml::{Arg, ArgDirection, Node};
 
 const NOTES: &str = "org.example.Notes";
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -614,6 +616,73 @@ async fn a_question_is_withdrawn_when_its_client_leaves() {
     let client = session.client().await;
     let notes = invoke(&client, "search-notes", json!({"query": ""})).await;
     assert!(notes.unwrap().starts_with("2 notes"));
+}
+
+/// The members of `interface` as another toolkit reads them.
+fn members(xml: &str, interface: &str) -> Vec<String> {
+    let node = Node::try_from(xml).unwrap();
+    let interface = node
+        .interfaces()
+        .iter()
+        .find(|found| found.name().as_str() == interface)
+        .unwrap_or_else(|| panic!("no {interface}"));
+    let arg = |arg: &Arg<'_>| {
+        let direction = match arg.direction() {
+            Some(ArgDirection::Out) => "out",
+            _ => "in",
+        };
+        format!("{direction} {}: {}", arg.name().unwrap_or("?"), arg.ty())
+    };
+    let methods = interface.methods().map(|method| {
+        let args: Vec<String> = method.args().iter().map(arg).collect();
+        format!("method {}({})", method.name(), args.join(", "))
+    });
+    let signals = interface.signals().map(|signal| {
+        let args: Vec<String> = signal
+            .args()
+            .iter()
+            .map(|arg| format!("{}: {}", arg.name().unwrap_or("?"), arg.ty()))
+            .collect();
+        format!("signal {}({})", signal.name(), args.join(", "))
+    });
+    let properties = interface
+        .properties()
+        .map(|property| format!("property {}: {}", property.name(), property.ty()));
+    let mut members: Vec<String> = methods.chain(signals).chain(properties).collect();
+    members.sort();
+    members
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_published_interfaces_are_the_ones_served() {
+    let session = Session::start(true);
+    let connection = session.connect().await;
+    let notes = provider_path(NOTES);
+    for (service, path, interface, published) in [
+        (
+            BROKER_NAME,
+            BROKER_PATH,
+            "io.github.app_actions.Broker1",
+            include_str!("../interfaces/io.github.app_actions.Broker1.xml"),
+        ),
+        (
+            NOTES,
+            notes.as_str(),
+            PROVIDER_INTERFACE,
+            include_str!("../interfaces/io.github.app_actions.Provider1.xml"),
+        ),
+    ] {
+        let served = IntrospectableProxy::builder(&connection)
+            .destination(service)
+            .path(path)
+            .build()
+            .await
+            .unwrap()
+            .introspect()
+            .await
+            .unwrap();
+        assert_eq!(members(published, interface), members(&served, interface));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

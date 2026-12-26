@@ -40,6 +40,7 @@ zbus = { version = "6.8.0", default-features = false, features = ["proxy", "serv
 
 [dev-dependencies]
 tempfile = "3.27.0"
+zbus_xml = "6.2"
 
 [[bin]]
 name = "app-actions-broker"
