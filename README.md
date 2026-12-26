@@ -81,6 +81,14 @@ terminal, and without a terminal it refuses. With
 `~/.local/share/dbus-1/services/`, and the right path in `Exec`, D-Bus starts it when a
 client needs it. The Nix package installs that file.
 
+On NixOS, the module of the flake installs everything:
+
+```nix
+# with inputs.app-actions.url = "github:app-actions/app-actions";
+imports = [ inputs.app-actions.nixosModules.default ];
+programs.app-actions.enable = true;
+```
+
 An AI agent starts `app-actions-mcp`, with no arguments, as an MCP server on stdin
 and stdout. It gets three tools whatever the number of apps: `search_actions`,
 `describe_action` and `run_action`. Files that an action returns go to
@@ -135,6 +143,7 @@ starts it once to ask, after the person allows it.
 - [`broker/`](broker): the D-Bus service file of the broker
 - [`krunner/`](krunner): the files that register the runner
 - [`examples/`](examples): an app that offers actions
+- [`nix/`](nix): the NixOS module
 
 ## What is missing
 
