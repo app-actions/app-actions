@@ -1,0 +1,69 @@
+{
+  "version": 0,
+  "actions": [
+    {
+      "id": "start-timer",
+      "title": "Start Timer",
+      "title[es]": "Iniciar temporizador",
+      "description": "Starts a timer that shows a notification when it ends. Returns its id.",
+      "effect": "change",
+      "input": {
+        "type": "object",
+        "properties": {
+          "minutes": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 1440,
+            "description": "How long it lasts, in minutes. It may have decimals."
+          },
+          "label": {
+            "type": "string",
+            "maxLength": 100,
+            "description": "What the notification says."
+          }
+        },
+        "required": ["minutes"],
+        "additionalProperties": false
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" }
+        },
+        "required": ["id"]
+      }
+    },
+    {
+      "id": "list-timers",
+      "title": "List Timers",
+      "title[es]": "Ver temporizadores",
+      "description": "Returns the timers that are running and the seconds each one has left.",
+      "effect": "read",
+      "output": {
+        "type": "object",
+        "properties": {
+          "timers": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": { "type": "string" },
+                "label": { "type": "string" },
+                "seconds-left": { "type": "integer" }
+              },
+              "required": ["id", "label", "seconds-left"]
+            }
+          }
+        },
+        "required": ["timers"]
+      }
+    },
+    {
+      "id": "show-timers",
+      "title": "Show Timers",
+      "title[es]": "Mostrar temporizadores",
+      "description": "Opens the window with the timers.",
+      "effect": "read"
+    }
+  ]
+}

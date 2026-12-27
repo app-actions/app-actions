@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Timer
+Name[es]=Temporizador
+Exec=@bin@/example-timer
+Icon=alarm-symbolic
+DBusActivatable=true
+Implements=io.github.app_actions.Provider1

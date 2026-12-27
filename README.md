@@ -51,7 +51,7 @@ cargo test                                    # on a private bus
 cargo run --bin app-actions-broker            # --terminal asks here, not in a dialog
 ```
 
-`cargo test -- --ignored` also runs the example as a Flatpak app, installed in a
+`cargo test -- --ignored flatpak` also runs the example as a Flatpak app, installed in a
 temporary folder with a minimal runtime. It needs `flatpak` and `patchelf`, and downloads
 nothing.
 
@@ -133,6 +133,26 @@ Install a manifest, a D-Bus service file and one more key in the desktop entry, 
 serve `io.github.app_actions.Provider1`. [`examples/`](examples) has all of them for
 a notes app, with its code in [`notes.rs`](examples/notes.rs).
 
+Two more examples use no library of this project, only what their toolkit has for D-Bus:
+
+| Example | Language | What it shows |
+|---|---|---|
+| [Timer](examples/gtk) | Python with GTK 4 | An app with state, and an action that opens the window |
+| [Shrink](examples/qt) | C++ with Qt 6 | Files in and out, progress and cancellation. The code that serves the interface is made from its XML |
+
+Each one installs with the usual tool of its language:
+
+```sh
+nix build .#examples -o target/examples       # both, with Nix
+make -C examples/gtk install PREFIX="$PWD/target/examples"     # or one by one
+cmake -S examples/qt -B target/qt -DCMAKE_INSTALL_PREFIX="$PWD/target/examples"
+cmake --build target/qt && cmake --install target/qt
+```
+
+After that, `examples/try.sh` installs them in your session too, and
+`EXAMPLES="$PWD/target/examples" cargo test -- --ignored example_in` tests them. The tests
+open windows: `xvfb-run` keeps them off your screen.
+
 In Rust, the library has the types, the check of who calls and nothing of an async
 runtime when its default feature is off. The app chooses one in its own `zbus`:
 
@@ -162,7 +182,7 @@ starts it once to ask, after the person allows it.
 - [`src/`](src): the reference broker, the MCP bridge and the KRunner runner
 - [`broker/`](broker): the D-Bus service file of the broker
 - [`krunner/`](krunner): the files that register the runner
-- [`examples/`](examples): an app that offers actions
+- [`examples/`](examples): apps that offer actions, in Rust, Python and C++
 - [`nix/`](nix): the NixOS module
 
 ## What is missing

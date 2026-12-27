@@ -45,7 +45,22 @@ jobs:
       - run: nix develop -c cargo build --locked --example notes
       - run: >
           nix shell --inputs-from . nixpkgs#flatpak nixpkgs#patchelf -c
-          nix develop -c cargo test --locked --test session -- --ignored
+          nix develop -c cargo test --locked --test session -- --ignored flatpak
+
+  # Providers that use GTK and Qt, and no code of this repository.
+  examples:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - run: nix build -L .#examples -o target/examples
+      - run: >
+          nix shell --inputs-from . nixpkgs#xvfb-run -c
+          nix develop -c env EXAMPLES="$PWD/target/examples"
+          xvfb-run -a cargo test --locked --test session -- --ignored example_in
 
   package:
     runs-on: ubuntu-latest

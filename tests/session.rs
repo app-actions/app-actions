@@ -169,7 +169,11 @@ impl Session {
             .env("HOME", dir)
             .env("XDG_RUNTIME_DIR", dir.join("run"))
             .env("XDG_CACHE_HOME", dir.join("cache"))
-            .env("XDG_CONFIG_DIRS", dir.join("none"));
+            .env("XDG_CONFIG_DIRS", dir.join("none"))
+            // A window goes to the display of the test, not to the person's.
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("QT_QPA_PLATFORM")
+            .env_remove("QT_QPA_PLATFORMTHEME");
         command
     }
 
@@ -210,9 +214,13 @@ impl Session {
     }
 
     fn saves(&self, change: &str) -> bool {
+        self.saves_for(NOTES, change)
+    }
+
+    fn saves_for(&self, app: &str, change: &str) -> bool {
         let program = env!("CARGO_BIN_EXE_app-actions-broker");
         let done = Self::command(self.dir.path(), &self.address, program)
-            .args([change, NOTES])
+            .args([change, app])
             .status();
         done.unwrap().success()
     }
@@ -1598,4 +1606,206 @@ async fn clients_hear_of_apps_installed_and_removed() {
         let change = tokio::time::timeout(PATIENCE, changes.next());
         assert!(change.await.expect("no change was announced").is_some());
     }
+}
+
+/// A session with `app`, one of the examples in other languages, installed and
+/// allowed. `EXAMPLES` is the folder they were installed in.
+async fn with_example(app: &str) -> Session {
+    let session = Session::start(false);
+    let share = PathBuf::from(std::env::var_os("EXAMPLES").expect("EXAMPLES is set")).join("share");
+    let data = session.dir.path().join("data");
+    for (from, to, extension) in [
+        ("applications", "applications", "desktop"),
+        ("app-actions", "app-actions", "json"),
+        ("dbus-1/services", "services", "service"),
+    ] {
+        let name = format!("{app}.{extension}");
+        fs::copy(share.join(from).join(&name), data.join(to).join(&name)).unwrap();
+    }
+    let bus = zbus::fdo::DBusProxy::new(&session.connect().await)
+        .await
+        .unwrap();
+    bus.reload_config().await.unwrap();
+    assert!(session.saves_for(app, "allow"));
+    session
+}
+
+/// What the specification asks of `app` itself, whatever the broker checks before.
+async fn conforms(mut session: Session, app: &str, invalid: &[(&str, &str)]) {
+    let connection = session.connect().await;
+    let provider = Provider1Proxy::builder(&connection)
+        .destination(app.to_owned())
+        .path(provider_path(app))
+        .build()
+        .await
+        .unwrap();
+    let refused = provider.get_manifest().await;
+    assert!(matches!(refused, Err(Error::Denied(_))), "{refused:?}");
+
+    session.broker.kill().unwrap();
+    session.broker.wait().unwrap();
+    let refused = provider.get_manifest().await;
+    assert!(matches!(refused, Err(Error::Denied(_))), "{refused:?}");
+    connection.request_name(BROKER_NAME).await.unwrap();
+
+    let installed = session.dir.path().join("data/app-actions");
+    let installed = fs::read_to_string(installed.join(format!("{app}.json"))).unwrap();
+    assert_eq!(provider.get_manifest().await.unwrap(), installed);
+    let unknown = provider.cancel("nothing").await;
+    assert!(matches!(unknown, Err(Error::NotFound(_))), "{unknown:?}");
+    let options = InvokeOptions::default();
+    let unknown = provider.invoke("1", "no-such-action", "", options).await;
+    assert!(matches!(unknown, Err(Error::NotFound(_))), "{unknown:?}");
+    for (action, arguments) in invalid {
+        let options = InvokeOptions::default();
+        let refused = provider.invoke("1", action, arguments, options).await;
+        assert!(
+            matches!(refused, Err(Error::InvalidArguments(_))),
+            "{action} {arguments}: {refused:?}"
+        );
+    }
+    let served = IntrospectableProxy::builder(&connection)
+        .destination(app.to_owned())
+        .path(provider_path(app))
+        .build()
+        .await
+        .unwrap()
+        .introspect()
+        .await
+        .unwrap();
+    let published = include_str!("../interfaces/io.github.app_actions.Provider1.xml");
+    assert_eq!(
+        members(published, PROVIDER_INTERFACE),
+        members(&served, PROVIDER_INTERFACE)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a display and the examples in other languages"]
+async fn example_in_gtk_and_python() {
+    const TIMER: &str = "org.example.Timer";
+    let session = with_example(TIMER).await;
+    let client = session.client().await;
+    let run = async |action: &str, arguments: Value| {
+        let options = InvokeOptions {
+            activation_token: Some("token".into()),
+            ..InvokeOptions::default()
+        };
+        client
+            .invoke("1", TIMER, action, &arguments.to_string(), options)
+            .await
+            .unwrap()
+    };
+    let started = run("start-timer", json!({"minutes": 5, "label": "Té"})).await;
+    let id: Value = serde_json::from_str(&started.data.unwrap()).unwrap();
+    run("start-timer", json!({"minutes": 0.01})).await;
+    run("show-timers", json!({})).await;
+    // The short one ends by itself.
+    let left = tokio::time::timeout(PATIENCE, async {
+        loop {
+            let listed = run("list-timers", json!({})).await;
+            let listed: Value = serde_json::from_str(&listed.data.unwrap()).unwrap();
+            if listed["timers"].as_array().unwrap().len() == 1 {
+                break listed["timers"][0].clone();
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    let left = left.await.unwrap();
+    assert_eq!((&left["id"], &left["label"]), (&id["id"], &json!("Té")));
+    assert!(left["seconds-left"].as_u64().unwrap() > 200, "{left}");
+
+    let invalid = [
+        ("start-timer", ""),
+        ("start-timer", "[]"),
+        ("start-timer", r#"{"minutes": true}"#),
+        ("start-timer", r#"{"minutes": NaN}"#),
+        ("start-timer", r#"{"minutes": 0}"#),
+        ("start-timer", r#"{"minutes": 1, "label": 2}"#),
+        ("list-timers", r#"{"all": true}"#),
+    ];
+    conforms(session, TIMER, &invalid).await;
+}
+
+/// The width and height of a JPEG.
+fn size_of_jpeg(bytes: &[u8]) -> (u16, u16) {
+    let mut at = 2;
+    loop {
+        assert_eq!(bytes[at], 0xff, "not a JPEG");
+        let number = |at: usize| u16::from_be_bytes([bytes[at], bytes[at + 1]]);
+        if matches!(bytes[at + 1], 0xc0 | 0xc2) {
+            return (number(at + 7), number(at + 5));
+        }
+        at += 2 + usize::from(number(at + 2));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a display and the examples in other languages"]
+async fn example_in_qt_and_cpp() {
+    const SHRINK: &str = "org.example.Shrink";
+    let mut session = with_example(SHRINK).await;
+    let client = session.client().await;
+    let mut picture = b"P6\n2000 1000\n255\n".to_vec();
+    picture.resize(picture.len() + 2000 * 1000 * 3, 128);
+    let path = session.dir.path().join("beach.ppm");
+    fs::write(&path, picture).unwrap();
+    let note = session.file("note.txt", "not a picture");
+
+    let shrink = |files: Vec<(String, File)>| {
+        let names: Vec<_> = files.iter().map(|(name, _)| name.clone()).collect();
+        let arguments = json!({"pictures": names, "width": 100}).to_string();
+        let files = files
+            .into_iter()
+            .map(|(name, file)| (name, "image/x-ppm".into(), OwnedFd::from(file).into()));
+        let options = InvokeOptions {
+            files: Some(files.collect()),
+            ..InvokeOptions::default()
+        };
+        let client = client.clone();
+        tokio::spawn(async move {
+            client
+                .invoke("1", SHRINK, "shrink-pictures", &arguments, options)
+                .await
+        })
+    };
+
+    // Its position is at the end, as after someone read it.
+    let mut read = File::open(&path).unwrap();
+    std::io::copy(&mut read, &mut std::io::sink()).unwrap();
+    let work = shrink(vec![("beach.ppm".into(), read)]);
+    session.answer("y");
+    let files = work.await.unwrap().unwrap().files.unwrap();
+    assert_eq!(files[0].1, "image/jpeg");
+    let saved = app_actions::files::save(files, &session.dir.path().join("saved")).unwrap();
+    assert_eq!(saved[0].file_name().unwrap(), "beach-small.jpg");
+    assert_eq!(size_of_jpeg(&fs::read(&saved[0]).unwrap()), (100, 50));
+
+    let work = shrink(vec![("note".into(), File::open(&note).unwrap())]);
+    session.answer("y");
+    let failed = work.await.unwrap();
+    assert!(matches!(failed, Err(Error::Failed(_))), "{failed:?}");
+
+    let mut progress = client.receive_progress().await.unwrap();
+    let many = (0..MOST_FILES).map(|n| (n.to_string(), File::open(&path).unwrap()));
+    let work = shrink(many.collect());
+    session.answer("y");
+    let step = tokio::time::timeout(PATIENCE, progress.next()).await;
+    let step = step.unwrap().unwrap();
+    let fraction = *step.args().unwrap().fraction();
+    assert!((0.0..1.0).contains(&fraction), "{fraction}");
+    client.cancel("1").await.unwrap();
+    let cancelled = work.await.unwrap();
+    assert!(
+        matches!(cancelled, Err(Error::Cancelled(_))),
+        "{cancelled:?}"
+    );
+
+    let invalid = [
+        ("shrink-pictures", ""),
+        ("shrink-pictures", "[]"),
+        ("shrink-pictures", r#"{"pictures": ["a"], "width": 100}"#),
+        ("shrink-pictures", r#"{"pictures": [], "width": 100}"#),
+    ];
+    conforms(session, SHRINK, &invalid).await;
 }

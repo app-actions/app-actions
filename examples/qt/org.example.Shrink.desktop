@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Shrink
+Name[es]=Achicar
+Exec=@bin@/example-shrink
+Icon=image-x-generic
+DBusActivatable=true
+Implements=io.github.app_actions.Provider1

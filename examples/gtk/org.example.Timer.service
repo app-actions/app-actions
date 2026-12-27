@@ -1,0 +1,3 @@
+[D-BUS Service]
+Name=org.example.Timer
+Exec=@bin@/example-timer --gapplication-service

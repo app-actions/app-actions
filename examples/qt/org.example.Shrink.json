@@ -1,0 +1,31 @@
+{
+  "version": 0,
+  "actions": [
+    {
+      "id": "shrink-pictures",
+      "title": "Shrink Pictures",
+      "title[es]": "Achicar imágenes",
+      "description": "Returns a smaller copy of each picture, as JPEG, or PNG when it has transparency. It keeps the proportions, never enlarges and does not change the originals.",
+      "effect": "read",
+      "input": {
+        "type": "object",
+        "properties": {
+          "pictures": {
+            "type": "array",
+            "items": { "type": "string", "format": "file" },
+            "minItems": 1,
+            "maxItems": 16
+          },
+          "width": {
+            "type": "integer",
+            "minimum": 16,
+            "maximum": 8192,
+            "description": "The most pixels a copy may have from side to side."
+          }
+        },
+        "required": ["pictures", "width"],
+        "additionalProperties": false
+      }
+    }
+  ]
+}

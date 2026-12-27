@@ -28,6 +28,38 @@
             substituteInPlace $out/share/dbus-1/services/*.service --replace-fail /usr/bin $out/bin
           '';
         };
+
+        # The examples in other languages: GTK with Python, Qt with C++.
+        examples = pkgs.symlinkJoin {
+          name = "app-actions-examples";
+          paths = [
+            (pkgs.stdenv.mkDerivation {
+              name = "example-timer";
+              src = self;
+              sourceRoot = "source/examples/gtk";
+              nativeBuildInputs = with pkgs; [
+                gobject-introspection
+                wrapGAppsHook4
+              ];
+              buildInputs = [
+                pkgs.gtk4
+                (pkgs.python3.withPackages (python: [ python.pygobject3 ]))
+              ];
+              makeFlags = [ "PREFIX=$(out)" ];
+            })
+            (pkgs.stdenv.mkDerivation {
+              name = "example-shrink";
+              src = self;
+              sourceRoot = "source/examples/qt";
+              nativeBuildInputs = with pkgs; [
+                cmake
+                ninja
+                qt6.wrapQtAppsHook
+              ];
+              buildInputs = [ pkgs.qt6.qtbase ];
+            })
+          ];
+        };
       });
 
       devShells = forAllSystems (pkgs: {
