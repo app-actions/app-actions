@@ -3,16 +3,20 @@
 
 mod broker;
 mod consent;
+mod folders;
 mod permissions;
 mod portal;
 mod registry;
 mod running;
 
 use std::error::Error;
+use std::io;
 use std::sync::Arc;
+use std::time::Duration;
 
 use app_actions::{BROKER_NAME, BROKER_PATH, PROVIDER_INTERFACE};
 use futures_util::StreamExt;
+use tokio::sync::mpsc;
 use zbus::fdo::DBusProxy;
 use zbus::message::Type;
 use zbus::names::BusName;
@@ -21,8 +25,12 @@ use zbus::{Connection, MatchRule, MessageStream};
 
 use broker::Broker;
 use consent::Consent;
-use registry::Registry;
+use folders::Watches;
+use registry::{Installed, Registry};
 use running::Running;
+
+/// Installing an app writes several files: they are announced together.
+const SETTLING: Duration = Duration::from_secs(1);
 
 const USAGE: &str =
     "usage: app-actions-broker [--terminal | list | allow <app-id> | disallow <app-id>]";
@@ -95,6 +103,11 @@ async fn serve(registry: Registry, terminal_only: bool) -> Result<(), Box<dyn Er
     let manifests = provider_signals(&connection, "ManifestChanged").await?;
     let bus = DBusProxy::new(&connection).await?;
     let departures = bus.receive_name_owner_changed().await?;
+    let folders = folder_changes(&registry).unwrap_or_else(|error| {
+        cannot_watch(&error);
+        mpsc::channel(1).1
+    });
+    let installed = registry.everything_installed();
     // Last, so that nobody finds the broker before it listens.
     connection.request_name(BROKER_NAME).await?;
     eprintln!("The App Actions broker is running.");
@@ -102,6 +115,7 @@ async fn serve(registry: Registry, terminal_only: bool) -> Result<(), Box<dyn Er
     tokio::select! {
         () = pass_progress_on(progress, &running, &emitter) => {}
         () = follow_manifests(manifests, &registry, &emitter) => {}
+        () = follow_installations(folders, installed, &registry, &emitter) => {}
         () = departures.for_each(async |change| {
             if let Ok(change) = change.args()
                 && change.new_owner().is_none()
@@ -160,8 +174,61 @@ async fn follow_manifests(
 ) {
     while let Some(Ok(_)) = manifests.next().await {
         registry.forget_asked();
-        if let Err(error) = Broker::actions_changed(emitter).await {
-            eprintln!("the change of actions was not announced: {error}");
+        announce(emitter).await;
+    }
+}
+
+/// Says when the folders of the apps change. The thread waits, as inotify does.
+fn folder_changes(registry: &Arc<Registry>) -> io::Result<mpsc::Receiver<()>> {
+    let mut watches = Watches::new(registry.folders())?;
+    let (sender, changes) = mpsc::channel(1);
+    let registry = Arc::clone(registry);
+    let mut wait = move || {
+        watches.wait()?;
+        std::thread::sleep(SETTLING);
+        // Before anyone reads the folders, so that no later change is missed.
+        watches = Watches::new(registry.folders())?;
+        io::Result::Ok(())
+    };
+    std::thread::Builder::new()
+        .name("app-folders".to_owned())
+        .spawn(move || {
+            loop {
+                if let Err(error) = wait() {
+                    return cannot_watch(&error);
+                }
+                if sender.blocking_send(()).is_err() {
+                    return;
+                }
+            }
+        })?;
+    Ok(changes)
+}
+
+fn cannot_watch(error: &io::Error) {
+    eprintln!("installed and removed apps will not be announced: {error}");
+}
+
+/// Announces the apps installed, updated and removed.
+async fn follow_installations(
+    mut changes: mpsc::Receiver<()>,
+    mut installed: Installed,
+    registry: &Registry,
+    emitter: &SignalEmitter<'_>,
+) {
+    while changes.recv().await.is_some() {
+        let now = registry.everything_installed();
+        if now != installed {
+            installed = now;
+            announce(emitter).await;
         }
+    }
+    // The rest of the broker works without this.
+    std::future::pending::<()>().await;
+}
+
+async fn announce(emitter: &SignalEmitter<'_>) {
+    if let Err(error) = Broker::actions_changed(emitter).await {
+        eprintln!("the change of actions was not announced: {error}");
     }
 }

@@ -17,7 +17,7 @@ use crate::permissions::{Choices, Permissions};
 
 const MANIFEST_TIMEOUT: Duration = Duration::from_secs(5);
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct App {
     pub(crate) id: String,
     pub(crate) name: String,
@@ -25,9 +25,18 @@ pub(crate) struct App {
     version: Version,
 }
 
-/// Where the desktop entry really is and when it changed. Some systems give every file
+/// Where a file really is and when it changed. Some systems give every file
 /// the same date, but a new folder for each version, behind a link.
 type Version = (PathBuf, SystemTime);
+
+fn version(path: &Path) -> Option<Version> {
+    let changed = fs::metadata(path).and_then(|data| data.modified()).ok()?;
+    Some((fs::canonicalize(path).ok()?, changed))
+}
+
+/// The apps that offer actions and their manifests, to tell whether they changed.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Installed(Vec<(App, Option<Version>)>);
 
 /// A manifest that came over D-Bus.
 #[derive(Debug)]
@@ -81,6 +90,21 @@ impl Registry {
         ids.iter().filter_map(|id| self.find(id)).collect()
     }
 
+    pub(crate) fn everything_installed(&self) -> Installed {
+        let with_manifest = |app: App| {
+            let manifest = self.manifest_path(&app).and_then(|path| version(&path));
+            (app, manifest)
+        };
+        Installed(self.all().into_iter().map(with_manifest).collect())
+    }
+
+    /// Where the files of the apps are installed.
+    pub(crate) fn folders(&self) -> impl Iterator<Item = PathBuf> {
+        self.data_dirs
+            .iter()
+            .flat_map(|dir| [dir.join("applications"), dir.join("app-actions")])
+    }
+
     /// The app and whether the person allows it.
     pub(crate) async fn installed(
         &self,
@@ -101,13 +125,16 @@ impl Registry {
             .map_err(|error| Error::Failed(format!("the permissions cannot be read: {error}")))
     }
 
-    /// The manifest the app installs, read without starting it.
-    pub(crate) fn installed_manifest(&self, app: &App) -> Option<Result<Arc<Manifest>, Error>> {
-        let path = self
-            .data_dirs
+    fn manifest_path(&self, app: &App) -> Option<PathBuf> {
+        self.data_dirs
             .iter()
             .map(|dir| dir.join("app-actions").join(format!("{}.json", app.id)))
-            .find(|path| path.is_file())?;
+            .find(|path| path.is_file())
+    }
+
+    /// The manifest the app installs, read without starting it.
+    pub(crate) fn installed_manifest(&self, app: &App) -> Option<Result<Arc<Manifest>, Error>> {
+        let path = self.manifest_path(app)?;
         let text = fs::read_to_string(&path)
             .map_err(|error| Error::Failed(format!("{}: {error}", path.display())));
         Some(text.and_then(|text| parsed(app, &text)))
@@ -230,8 +257,7 @@ impl App {
     }
 
     fn read(id: &str, path: &Path, locale: &Locale) -> Option<Self> {
-        let changed = fs::metadata(path).and_then(|data| data.modified()).ok()?;
-        let version = (fs::canonicalize(path).ok()?, changed);
+        let version = version(path)?;
         let text = fs::read_to_string(path).ok()?;
         let keys = group(&text, "[Desktop Entry]");
         let offers_actions = keys

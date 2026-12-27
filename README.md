@@ -169,8 +169,6 @@ starts it once to ask, after the person allows it.
 
 - The broker asks in English only, though the titles of the actions are translated.
 - It recognizes the sandbox of Flatpak, not that of Snap.
-- It does not watch for installed or removed apps: `ActionsChanged` follows only
-  `ManifestChanged`. Each search does read the files again.
 - The KRunner runner shows no progress and cannot cancel an action.
 
 ## Before v1

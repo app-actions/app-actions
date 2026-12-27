@@ -201,6 +201,9 @@ A broker SHOULD install a D-Bus service file, so that the first client starts it
 | `Progress` | signal `(s invocation, d fraction, s message)` |
 | `ActionsChanged` | signal `()` |
 
+- `ActionsChanged` is emitted after a `ManifestChanged` and when an app that
+  offers actions is installed, updated or removed. A client that keeps a list
+  reads it again.
 - `Search` returns `app`, `app-name`, `action`, `title` and `effect`, all `s`,
   for allowed apps only, and `icon` (`s`) when the desktop entry has an `Icon`,
   with the same value. An empty query matches everything. The option `limit`

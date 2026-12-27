@@ -1578,3 +1578,24 @@ async fn a_flatpak_app_offers_actions_and_a_sandboxed_client_is_refused() {
     let outcome = check.await.unwrap();
     assert!(matches!(outcome, Err(Error::Cancelled(_))), "{outcome:?}");
 }
+
+#[tokio::test]
+async fn clients_hear_of_apps_installed_and_removed() {
+    let session = Session::start(true);
+    let broker = session.client().await;
+    let mut changes = broker.receive_actions_changed().await.unwrap();
+    let applications = session.dir.path().join("data/applications");
+    let entry = applications.join("org.example.Notes.desktop");
+    let away = session.dir.path().join("away.desktop");
+
+    // Nothing that offers actions.
+    fs::write(applications.join("other.desktop"), "[Desktop Entry]\n").unwrap();
+    let unrelated = tokio::time::timeout(Duration::from_secs(2), changes.next());
+    assert!(unrelated.await.is_err());
+
+    for (from, to) in [(&entry, &away), (&away, &entry)] {
+        fs::rename(from, to).unwrap();
+        let change = tokio::time::timeout(PATIENCE, changes.next());
+        assert!(change.await.expect("no change was announced").is_some());
+    }
+}
