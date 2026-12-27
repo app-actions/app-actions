@@ -5,12 +5,15 @@
     <method name="Search">
       <arg name="query" type="s" direction="in"/>
       <arg name="options" type="a{sv}" direction="in"/>
+      <annotation name="org.qtproject.QtDBus.QtTypeName.In1" value="QVariantMap"/>
       <arg name="actions" type="aa{sv}" direction="out"/>
+      <annotation name="org.qtproject.QtDBus.QtTypeName.Out0" value="QList&lt;QVariantMap&gt;"/>
     </method>
     <method name="Describe">
       <arg name="app" type="s" direction="in"/>
       <arg name="action" type="s" direction="in"/>
       <arg name="description" type="a{sv}" direction="out"/>
+      <annotation name="org.qtproject.QtDBus.QtTypeName.Out0" value="QVariantMap"/>
     </method>
     <method name="Invoke">
       <arg name="invocation" type="s" direction="in"/>
@@ -18,7 +21,9 @@
       <arg name="action" type="s" direction="in"/>
       <arg name="arguments" type="s" direction="in"/>
       <arg name="options" type="a{sv}" direction="in"/>
+      <annotation name="org.qtproject.QtDBus.QtTypeName.In4" value="QVariantMap"/>
       <arg name="result" type="a{sv}" direction="out"/>
+      <annotation name="org.qtproject.QtDBus.QtTypeName.Out0" value="QVariantMap"/>
     </method>
     <method name="Cancel">
       <arg name="invocation" type="s" direction="in"/>

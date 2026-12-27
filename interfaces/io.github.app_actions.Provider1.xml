@@ -10,7 +10,9 @@
       <arg name="action" type="s" direction="in"/>
       <arg name="arguments" type="s" direction="in"/>
       <arg name="options" type="a{sv}" direction="in"/>
+      <annotation name="org.qtproject.QtDBus.QtTypeName.In3" value="QVariantMap"/>
       <arg name="result" type="a{sv}" direction="out"/>
+      <annotation name="org.qtproject.QtDBus.QtTypeName.Out0" value="QVariantMap"/>
     </method>
     <method name="Cancel">
       <arg name="invocation" type="s" direction="in"/>
