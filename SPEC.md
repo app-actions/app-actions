@@ -141,6 +141,8 @@ unique in a call. `"format": "file"` anywhere else in `input` has no meaning.
   result. The reference bus disconnects, with no error, who sends a message with
   [more descriptors](https://dbus.freedesktop.org/doc/dbus-daemon.1.html). A client
   MUST check it before the call, and the broker MUST refuse more than 16.
+- A descriptor may have been read before. A provider SHOULD read it from the start,
+  whatever its position.
 - A folder is not a file, and v0 has no way to pass one.
 - A bridge that takes paths, as one for MCP does, MUST open them with no more
   access than its client has. When the client is in a sandbox and the bridge is
@@ -289,8 +291,10 @@ language model, does not have to load every schema of every app.
 ## 7. Security
 
 - **Who may call a provider.** `Invoke`, `Cancel` and `GetManifest` MUST be
-  refused unless the sender is the current owner of
-  `io.github.app_actions.Broker`.
+  refused with `Error.Denied` unless the sender is the current owner of
+  `io.github.app_actions.Broker`. When nobody owns that name, every sender is
+  refused. `GetNameOwner` of the bus tells who does; the provider MUST ask it for
+  each call, or follow `NameOwnerChanged`.
 - **What that does not stop.** A process of the same user outside a sandbox can
   take the broker's name before the broker does, or change its settings. This
   specification does not protect against such a process.
