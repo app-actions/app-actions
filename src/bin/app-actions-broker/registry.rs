@@ -303,6 +303,11 @@ impl App {
     pub(crate) async fn start(&self, connection: &Connection) -> Result<OwnedUniqueName, Error> {
         let bus = DBusProxy::new(connection).await?;
         let name = WellKnownName::try_from(self.id.clone())?;
+        // The bus only starts names it has a service file for, and says so even when the
+        // app is running.
+        if let Ok(owner) = bus.get_name_owner(BusName::from(name.clone())).await {
+            return Ok(owner);
+        }
         bus.start_service_by_name(name.clone(), 0)
             .await
             .map_err(|error| Error::Failed(format!("{} did not start: {error}", self.name)))?;

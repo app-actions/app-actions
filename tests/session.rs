@@ -451,6 +451,47 @@ async fn searching_starts_no_app_that_installs_its_manifest_and_running_does() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_app_without_a_service_file_runs_its_actions_while_it_is_open() {
+    let session = Session::start(true);
+    session.set_allowed("allow");
+    let client = session.client().await;
+    let service = session
+        .dir
+        .path()
+        .join("data/services/org.example.Notes.service");
+    fs::remove_file(service).unwrap();
+    let bus = zbus::fdo::DBusProxy::new(client.inner().connection())
+        .await
+        .unwrap();
+    bus.reload_config().await.unwrap();
+
+    let closed = invoke(&client, "search-notes", json!({"query": "bread"})).await;
+    let error = closed.unwrap_err();
+    assert!(matches!(error, Error::Failed(_)), "{error:?}");
+    assert!(!app_actions::broker_is_missing(&error));
+
+    let notes = Path::new(env!("CARGO_BIN_EXE_app-actions-broker"))
+        .with_file_name("examples")
+        .join("notes");
+    let mut app = Session::command(
+        session.dir.path(),
+        &session.address,
+        notes.to_str().unwrap(),
+    )
+    .spawn()
+    .unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    while !bus.name_has_owner(NOTES.try_into().unwrap()).await.unwrap() {
+        assert!(Instant::now() < deadline, "the app did not take its name");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let found = invoke(&client, "search-notes", json!({"query": "bread"})).await;
+    app.kill().unwrap();
+    app.wait().unwrap();
+    assert!(found.unwrap().contains("Buy bread"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_app_without_an_installed_manifest_is_asked_for_it() {
     let session = Session::start(false);
     session.set_allowed("allow");
