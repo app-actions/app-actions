@@ -310,7 +310,14 @@ impl App {
         }
         bus.start_service_by_name(name.clone(), 0)
             .await
-            .map_err(|error| Error::Failed(format!("{} did not start: {error}", self.name)))?;
+            .map_err(|error| {
+                Error::Failed(match error {
+                    zbus::fdo::Error::ServiceUnknown(_) => {
+                        format!("{} is not open and cannot start on its own", self.name)
+                    }
+                    error => format!("{} did not start: {error}", self.name),
+                })
+            })?;
         let owner = bus.get_name_owner(BusName::from(name)).await;
         Ok(owner.map_err(zbus::Error::from)?)
     }

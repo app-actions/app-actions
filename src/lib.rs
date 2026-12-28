@@ -243,7 +243,7 @@ pub async fn process_outside_sandbox(
 /// Whether a call failed because no broker is running.
 #[must_use]
 pub fn broker_is_missing(error: &Error) -> bool {
-    // An app that does not start is told by the broker, with the same words in its message.
+    // The broker may quote the same words about an app, in an error of its own.
     matches!(error, Error::ZBus(error)
         if error.to_string().contains("org.freedesktop.DBus.Error.ServiceUnknown"))
 }

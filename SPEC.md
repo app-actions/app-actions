@@ -26,7 +26,8 @@ Implements=io.github.app_actions.Provider1
 The provider:
 
 - MUST own its app ID as a bus name;
-- MUST install a D-Bus service file for that name;
+- SHOULD install a D-Bus service file for that name. Without it the bus cannot start the
+  app, and its actions run only while it is open;
 - MUST serve `io.github.app_actions.Provider1` at the object path made from its
   app ID as for `DBusActivatable`: a `/` in front, `.` turned into `/` and `-`
   into `_`.
@@ -36,6 +37,11 @@ A Flatpak provider MUST also have
 [bus filter](https://github.com/flatpak/xdg-dbus-proxy/blob/main/flatpak-proxy.c)
 hides the owner of that name, and the provider cannot make the check of
 section 7.
+
+The broker MUST use the process that owns the app ID when there is one, and start the app
+through the bus only when there is none: the bus refuses to start a name with no service
+file even while the app is open. When the app is closed and cannot be started, the broker
+MUST answer `Error.Failed` and SHOULD say that the app is not open.
 
 The broker MUST ignore an entry with `Hidden=true`. An entry with
 `NoDisplay=true` is valid.

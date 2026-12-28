@@ -467,7 +467,10 @@ async fn an_app_without_a_service_file_runs_its_actions_while_it_is_open() {
 
     let closed = invoke(&client, "search-notes", json!({"query": "bread"})).await;
     let error = closed.unwrap_err();
-    assert!(matches!(error, Error::Failed(_)), "{error:?}");
+    assert!(
+        matches!(&error, Error::Failed(told) if told == "Notes is not open and cannot start on its own"),
+        "{error:?}"
+    );
     assert!(!app_actions::broker_is_missing(&error));
 
     let notes = Path::new(env!("CARGO_BIN_EXE_app-actions-broker"))
