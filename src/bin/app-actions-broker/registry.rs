@@ -145,9 +145,31 @@ impl Registry {
         connection: &Connection,
         app: &App,
     ) -> Result<Arc<Manifest>, Error> {
-        if let Some(manifest) = self.installed_manifest(app) {
-            return manifest;
+        let installed = self.installed_manifest(app).transpose()?;
+        let Some(installed) = installed else {
+            return self.asked_manifest(connection, app).await;
+        };
+        if !installed.dynamic {
+            return Ok(installed);
         }
+        match self.asked_manifest(connection, app).await {
+            Ok(more) => Ok(Arc::new(installed.with(&more))),
+            Err(error) => {
+                eprintln!(
+                    "only the installed actions of {} are listed: {error}",
+                    app.id
+                );
+                Ok(installed)
+            }
+        }
+    }
+
+    /// The manifest the app tells over D-Bus.
+    async fn asked_manifest(
+        &self,
+        connection: &Connection,
+        app: &App,
+    ) -> Result<Arc<Manifest>, Error> {
         if let Some(asked) = self.asked().get(&app.id)
             && asked.version == app.version
         {
@@ -193,9 +215,11 @@ impl Registry {
         action: &Action,
     ) -> Result<(), Error> {
         let same_process = |asked: &Asked| asked.owner == *owner;
-        if self.installed_manifest(app).is_some()
-            || self.asked().get(&app.id).is_some_and(same_process)
-        {
+        let is_installed = self
+            .installed_manifest(app)
+            .transpose()?
+            .is_some_and(|manifest| manifest.action(&action.id).is_some());
+        if is_installed || self.asked().get(&app.id).is_some_and(same_process) {
             return Ok(());
         }
         let asking = self.ask(connection, app, owner.clone());

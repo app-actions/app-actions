@@ -27,6 +27,9 @@ pub enum ManifestError {
 #[derive(Debug, Deserialize)]
 pub struct Manifest {
     version: u32,
+    /// The app has more actions than its file lists, and tells them over D-Bus.
+    #[serde(default)]
+    pub dynamic: bool,
     pub actions: Vec<Action>,
 }
 
@@ -101,6 +104,20 @@ impl Manifest {
             }
         }
         Ok(manifest)
+    }
+
+    /// These actions and those of `more` with another id.
+    #[must_use]
+    pub fn with(&self, more: &Self) -> Self {
+        let new = more
+            .actions
+            .iter()
+            .filter(|action| self.action(&action.id).is_none());
+        Self {
+            version: self.version,
+            dynamic: self.dynamic,
+            actions: self.actions.iter().chain(new).cloned().collect(),
+        }
     }
 
     #[must_use]
