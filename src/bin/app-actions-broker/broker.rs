@@ -10,8 +10,8 @@ use std::time::Duration;
 use app_actions::locale::Locale;
 use app_actions::manifest::{Action, Effect};
 use app_actions::{
-    Description, Error, InvokeOptions, MOST_FILES, Match, Outcome, PassedFile, Provider1Proxy,
-    SearchOptions, parse_arguments, process_outside_sandbox,
+    AccessOptions, Description, Error, Grant, InvokeOptions, MOST_FILES, Match, Offer, Outcome,
+    PassedFile, Provider1Proxy, SearchOptions, parse_arguments, process_outside_sandbox,
 };
 use futures_util::StreamExt;
 use rustix::fs::{FileType, OFlags};
@@ -24,10 +24,11 @@ use zbus::names::BusName;
 use zbus::object_server::SignalEmitter;
 use zbus::{Connection, interface};
 
+use crate::access::{self, Grants, Offered};
 use crate::consent::{About, Answer, Consent, Question};
 use crate::permissions::{Choices, Memory, Remembered};
 use crate::registry::{App, Registry};
-use crate::running::{Running, Started};
+use crate::running::{Asking, Ongoing, Running, Started};
 
 /// How often a cancellation is repeated to an app that does not know the invocation yet.
 const CANCEL_ATTEMPTS: u32 = 6;
@@ -41,6 +42,8 @@ pub(crate) struct Broker {
     pub(crate) consent: Consent,
     /// One search at a time asks whether to allow an app.
     pub(crate) offering: Mutex<()>,
+    /// One change at a time to what the clients may use of the apps.
+    pub(crate) granting: Mutex<()>,
 }
 
 struct Caller {
@@ -168,8 +171,11 @@ impl Broker {
         };
         // The app gets the arguments the person saw: parsed once, with no repeated keys.
         let arguments = arguments.to_string();
+        // Never the one the client sent.
+        let client_id = Some(caller.id(request.client_name));
         let sent = InvokeOptions {
             client_name: options.client_name,
+            client_id,
             activation_token: options.activation_token,
             files: (!files.is_empty()).then_some(files),
         };
@@ -203,6 +209,53 @@ impl Broker {
         } else {
             Err(Error::NotFound(format!("“{invocation}” is not running")))
         }
+    }
+
+    #[zbus(out_args("granted"))]
+    async fn request_access(
+        &self,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+        invocation: &str,
+        offers: Vec<Offer>,
+        options: AccessOptions,
+    ) -> Result<Vec<String>, Error> {
+        let mut ongoing = self.ongoing(&header, invocation)?;
+        let offers = access::offered(offers)?;
+        let asking = Arc::clone(&ongoing.asking);
+        tokio::select! {
+            granted = self.grant(connection, &asking, &offers, options.multiple == Some(true)) => {
+                granted
+            }
+            () = ongoing.over() => Err(Error::Cancelled("the invocation ended".to_owned())),
+        }
+    }
+
+    #[zbus(out_args("granted"))]
+    async fn list_access(
+        &self,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+        invocation: &str,
+    ) -> Result<Vec<Grant>, Error> {
+        let asking = self.ongoing(&header, invocation)?.asking;
+        let grants = Grants::read(connection, &asking.app.id, &asking.client_id).await?;
+        Ok(grants.list())
+    }
+
+    async fn add_access(
+        &self,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+        invocation: &str,
+        created: Vec<Grant>,
+    ) -> Result<(), Error> {
+        let asking = self.ongoing(&header, invocation)?.asking;
+        let created = access::created(created)?;
+        let _turn = self.granting.lock().await;
+        let mut grants = Grants::read(connection, &asking.app.id, &asking.client_id).await?;
+        grants.add(created);
+        grants.save().await
     }
 
     #[zbus(signal)]
@@ -240,8 +293,74 @@ impl Broker {
         self.registry
             .check_unchanged(connection, &app, &owner, action)
             .await?;
-        started.runs_in(owner.clone());
+        started.runs_in(
+            owner.clone(),
+            Asking {
+                app: app.clone(),
+                client_id: caller.id(request.client_name),
+                client_name: request.client_name.to_owned(),
+                process: caller.process(),
+            },
+        );
         Ok(app.provider(connection, &owner).await?)
+    }
+}
+
+impl Broker {
+    fn ongoing(&self, header: &Header<'_>, invocation: &str) -> Result<Ongoing, Error> {
+        header
+            .sender()
+            .and_then(|sender| self.running.ongoing(sender.as_str(), invocation))
+            .ok_or_else(|| Error::NotFound(format!("this app is not running “{invocation}”")))
+    }
+
+    /// The resources of `offers` the client may use, after asking the person if needed.
+    async fn grant(
+        &self,
+        connection: &Connection,
+        asking: &Asking,
+        offers: &[Offered],
+        multiple: bool,
+    ) -> Result<Vec<String>, Error> {
+        // One at a time, so that two calls that need the same ask once.
+        let _turn = self.granting.lock().await;
+        let mut grants = Grants::read(connection, &asking.app.id, &asking.client_id).await?;
+        let (held, missing): (Vec<&Offered>, Vec<&Offered>) =
+            offers.iter().partition(|offer| grants.cover(offer));
+        let resources = |offers: &[&Offered]| -> Vec<String> {
+            offers.iter().map(|offer| offer.resource.clone()).collect()
+        };
+        if missing.is_empty() || (!multiple && !held.is_empty()) {
+            return Ok(resources(&held));
+        }
+        let question = Question {
+            client: &asking.client_name,
+            process: &asking.process,
+            app_id: &asking.app.id,
+            app: &asking.app.name,
+            about: About::Access {
+                offers: &missing,
+                multiple,
+            },
+        };
+        let reply = self.consent.ask(&question, grants.can_be_saved()).await;
+        let chosen: Vec<&Offered> = match reply.answer {
+            Answer::No | Answer::Unanswered => Vec::new(),
+            Answer::Once | Answer::Always => reply
+                .chosen
+                .iter()
+                .filter_map(|index| missing.get(*index).copied())
+                .collect(),
+        };
+        if reply.answer == Answer::Always && !chosen.is_empty() {
+            grants.add(chosen.iter().map(|offer| offer.grant()));
+            if let Err(error) = grants.save().await {
+                eprintln!("the answer was not remembered: {error}");
+            }
+        }
+        let mut granted = resources(&held);
+        granted.extend(resources(&chosen));
+        Ok(granted)
     }
 }
 
@@ -350,7 +469,7 @@ impl Broker {
                     query,
                 },
             };
-            let answer = self.consent.ask(&question, false).await;
+            let answer = self.consent.ask(&question, false).await.answer;
             self.decided(connection, &offer.app, answer).await
         };
         tokio::select! {
@@ -403,7 +522,7 @@ impl Broker {
             app: &app.name,
             about: About::App,
         };
-        let answer = self.consent.ask(&question, false).await;
+        let answer = self.consent.ask(&question, false).await.answer;
         if self.decided(connection, &app.id, answer).await? {
             Ok(app)
         } else {
@@ -421,7 +540,7 @@ impl Broker {
         action: &Action,
     ) -> Result<(), Error> {
         let title = action.title_in(&self.registry.locale);
-        let client = format!("{} ({})", request.client_name, caller.program);
+        let client = caller.id(request.client_name);
         let remembered = Remembered::new(connection, &app.id, &action.id, client).await?;
         // The person sees every file that is handed over.
         let memory = if request.files.is_empty() {
@@ -448,7 +567,8 @@ impl Broker {
                     .map_err(|error| Error::Failed(format!("a file has no path: {error}")))?,
             },
         };
-        match self.consent.ask(&question, memory == Memory::Nothing).await {
+        let reply = self.consent.ask(&question, memory == Memory::Nothing).await;
+        match reply.answer {
             Answer::Once => {}
             Answer::Always => {
                 if let Err(error) = remembered.allow().await {
@@ -487,6 +607,11 @@ impl Broker {
 }
 
 impl Caller {
+    /// Names the client in what is remembered about it.
+    fn id(&self, client_name: &str) -> String {
+        format!("{client_name} ({})", lasting(&self.program))
+    }
+
     fn process(&self) -> String {
         format!("{}, process {}", self.program, self.pid)
     }
@@ -499,6 +624,25 @@ impl Caller {
         );
         Ok(Self { program, pid })
     }
+}
+
+/// The path of a program without what an update changes. In the Nix store that is the hash
+/// and the version of its folder; Linux marks a program replaced while it runs.
+fn lasting(program: &str) -> String {
+    let program = program.strip_suffix(" (deleted)").unwrap_or(program);
+    let Some((folder, inside)) = program
+        .strip_prefix("/nix/store/")
+        .and_then(|path| path.split_once('/'))
+    else {
+        return program.to_owned();
+    };
+    let name = folder.split_once('-').map_or(folder, |(_hash, name)| name);
+    // As Nix does: the version starts at the first dash that no letter follows.
+    let version = name
+        .match_indices('-')
+        .map(|(dash, _)| dash)
+        .find(|dash| !name[dash + 1..].starts_with(|next: char| next.is_ascii_alphabetic()));
+    format!("{}/{inside}", &name[..version.unwrap_or(name.len())])
 }
 
 fn unknown(app: &App, action: &str) -> Error {
@@ -640,4 +784,18 @@ fn check_descriptors(files: &[PassedFile]) -> Result<(), String> {
 
 fn path_of(file: &impl AsFd) -> io::Result<PathBuf> {
     std::fs::read_link(format!("/proc/self/fd/{}", file.as_fd().as_raw_fd()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_program_keeps_its_name_after_an_update() {
+        let store = |folder: &str| lasting(&format!("/nix/store/{folder}/bin/agent"));
+        assert_eq!(store("0a1b-my-agent-1.2.0"), "my-agent/bin/agent");
+        assert_eq!(store("9z8y-my-agent-1.3.0-rc1"), "my-agent/bin/agent");
+        assert_eq!(store("9z8y-agent"), "agent/bin/agent");
+        assert_eq!(lasting("/usr/bin/agent (deleted)"), "/usr/bin/agent");
+    }
 }

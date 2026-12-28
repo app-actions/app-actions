@@ -189,7 +189,7 @@ impl Runner {
         let options = InvokeOptions {
             client_name: Some("KRunner".to_owned()),
             activation_token,
-            files: None,
+            ..InvokeOptions::default()
         };
         let outcome = self
             .broker

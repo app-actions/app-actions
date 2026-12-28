@@ -62,10 +62,19 @@ otherwise. Asking each new process once is enough. Two kinds of provider need th
 - Flatpak apps, since Flatpak exports a fixed list of folders and this is not
   one of them.
 
+An app may have both: actions that are always there, and others that come from its
+plugins or its state. Its file lists the first and has `"dynamic": true`. Once the
+person has allowed the app, the broker also calls `GetManifest` and adds the actions
+whose `id` the file does not have; when both have it, the file wins. The rules above
+apply to the actions added. When the app does not answer in a reasonable time, the
+broker SHOULD go on with those of the file. A search that finds nothing to run in such
+an app may start it, so an app SHOULD set `dynamic` only when it needs it.
+
 | Field | Required | Meaning |
 |---|---|---|
 | `version` | yes | `0` |
 | `actions` | yes | An array of actions |
+| `dynamic` | no | In a file: `true` when the app has more actions than the file lists. Default: `false` |
 
 Each action:
 
@@ -111,6 +120,9 @@ unknown `effect` as `destroy` and MUST ignore unknown fields.
   `Error.NotFound`, with growing pauses and a limit of attempts.
 - Unknown `options` MUST be ignored. v0 defines:
   - `client-name` (`s`): the name to show for the client, which is not verified;
+  - `client-id` (`s`): tells one client from another, so that the app can keep things
+    apart for each. Only the broker sets it: it MUST drop the one a client sends. It is
+    opaque, at most 512 bytes, and SHOULD stay the same after an update of the client;
   - `activation-token` (`s`): an
     [XDG activation token](https://wayland.app/protocols/xdg-activation-v1), with
     which the app can bring its window to the front. A client that has one, such
@@ -183,6 +195,43 @@ the file as soon as it has that descriptor.
 - A bridge to a language model SHOULD save files where its client can read them, apart
   from the person's own, and remove them after some time.
 
+### Access to part of an app
+
+Allowing an app lets a client run its actions, but the person may want it to use only
+some of what the app holds: one note and not the diary. The app knows what it holds and
+enforces the limit; the broker asks and remembers, so that the question looks the same in
+every app and is not drawn by the app.
+
+While it runs an invocation, the provider MAY call three methods of
+[the broker](#5-broker-interface) with the `invocation` it was given:
+
+- `RequestAccess` asks the person. Each offer is a resource, an access and a title:
+  - the resource is a name the app chooses, from 1 to 256 bytes, unique in the call. It is
+    opaque to the broker, never shown, and SHOULD last as long as what it names;
+  - the access is `read` or `change`, and `change` includes `read`;
+  - the title is what the person sees, in their language.
+
+  By default the person chooses one offer. The app SHOULD offer the least that is enough
+  first, and may add wider ones after it, such as the folder of the note. With the option
+  `multiple` (`b`) the person may choose several, as when the client searches and the
+  person picks what it may see. The answer has the resources granted, and is empty when
+  the person refuses. An offer the client already has is granted with no question, and
+  without `multiple` one is enough to answer.
+- `ListAccess` returns what the client was given and the broker remembers, without a
+  question. An answer that was only for one invocation is not in it.
+- `AddAccess` tells the broker that the client may use what this invocation created. It
+  asks nothing, so an app MUST NOT use it for what was there before.
+
+The app:
+
+- MUST answer `Error.Denied` when nothing was granted, or leave out of a result what was
+  not. It MUST NOT tell the client the title, the number or the existence of what it left
+  out, though it MAY say that there may be more;
+- MUST check each resource it is about to use and not only the one it asked about, such as
+  a note that another one quotes;
+- MUST ask in its own window, or refuse, when the broker answers `UnknownMethod`: it is
+  older than these methods.
+
 ### Errors
 
 Under `io.github.app_actions.Error`: `NotFound`, `InvalidArguments`, `Denied`,
@@ -200,6 +249,9 @@ A broker SHOULD install a D-Bus service file, so that the first client starts it
 | `Describe` | `(s app, s action) → (a{sv} description)` |
 | `Invoke` | `(s invocation, s app, s action, s arguments, a{sv} options) → (a{sv} result)` |
 | `Cancel` | `(s invocation)` |
+| `RequestAccess` | `(s invocation, a(sss) offers, a{sv} options) → (as granted)` |
+| `ListAccess` | `(s invocation) → (a(ss) granted)` |
+| `AddAccess` | `(s invocation, a(ss) created)` |
 | `Progress` | signal `(s invocation, d fraction, s message)` |
 | `ActionsChanged` | signal `()` |
 
@@ -238,6 +290,13 @@ A broker SHOULD install a D-Bus service file, so that the first client starts it
   only that client can cancel it. `Cancel` of any other invocation MUST answer
   `Error.NotFound`.
 - When a client leaves the bus, the broker MUST cancel its invocations.
+- `RequestAccess`, `ListAccess` and `AddAccess` are for the app that runs the
+  invocation, with the ID the broker gave it. The broker MUST answer `Error.NotFound`
+  to anybody else and once the invocation has ended. It MUST answer
+  `Error.InvalidArguments` to a call that does not follow [section 4](#4-provider-interface),
+  and to one with more than 16 offers or, in `AddAccess`, more than 16 resources.
+- A cancelled or ended invocation MUST close its question, and `RequestAccess` then
+  answers `Error.Cancelled`.
 
 Search and description are separate so that a client with little room, such as a
 language model, does not have to load every schema of every app.
@@ -267,7 +326,8 @@ language model, does not have to load every schema of every app.
   | Entry | Application | Permissions |
   |---|---|---|
   | `offer` | App ID | `yes`: allowed. `no`: refused or turned off |
-  | `<app-id>/<action-id>` | The client, as the broker names it | `yes`: not asked again |
+  | `<app-id>/<action-id>` | The client: its `client-id` | `yes`: not asked again |
+  | `<app-id>/:access` | The client: its `client-id` | One `read:<resource>` or `change:<resource>` for each it was given |
 
   The broker MUST follow a change by another program from the next call on.
 - A system MAY allow apps from the start, with one app ID in each line of
@@ -279,6 +339,11 @@ language model, does not have to load every schema of every app.
   `effect`, and show the file's path as the system reports it for the descriptor,
   not only the name the client gave. It MUST show every file, however many. This answer
   MUST NOT be remembered.
+- The question of `RequestAccess` MUST show the client, the app and the access of every
+  offer, and MUST NOT choose any from the start when several may be chosen. It counts for
+  this invocation, unless the person chooses not to be asked again: then it counts for
+  the same client and app until the person takes it back. Turning the app off MUST forget
+  it.
 - A question that is closed or cannot be shown counts as a refusal.
 - How the broker asks is up to it. On a desktop with portals it can use the dialog
   of `org.freedesktop.impl.portal.Access`. Text that comes from the client or the
@@ -315,7 +380,15 @@ language model, does not have to load every schema of every app.
 - **A returned file is as trustworthy as its app.** Its name, media type and content
   are what the app says. The broker does not look inside.
 - **Client names are not verified.** The broker SHOULD also show what it can learn
-  from the bus about the calling process.
+  from the bus about the calling process. `client-id` SHOULD come from that too, but it is
+  no proof of identity: another program of the same user can start that one, or copy its
+  name.
+- **Access is as good as the app that enforces it.** The broker remembers what the person
+  gave and does not see what the app does with it. The titles of the offers are also a
+  claim by the app.
+- **A question gives something away.** The client may guess from the delay that something
+  matched. An app that wants to hide even that can answer the same after a refusal and
+  when nothing matched.
 - **Prompt injection.** Titles, descriptions and results may hold text written to
   steer a language model. A bridge to one MUST mark them as coming from the app
   and MUST NOT present them as instructions.

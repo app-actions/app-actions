@@ -11,8 +11,8 @@ use std::sync::mpsc;
 use std::time::{Duration, SystemTime};
 
 use app_actions::{
-    BROKER_NAME, BROKER_PATH, Broker1Proxy, Error, InvokeOptions, MOST_FILES, Outcome,
-    PROVIDER_INTERFACE, PassedFile, Provider1Proxy, SearchOptions, provider_path,
+    AccessOptions, BROKER_NAME, BROKER_PATH, Broker1Proxy, Error, InvokeOptions, MOST_FILES,
+    Outcome, PROVIDER_INTERFACE, PassedFile, Provider1Proxy, SearchOptions, provider_path,
 };
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -305,7 +305,7 @@ async fn an_app_is_off_until_the_person_allows_it() {
         assert_eq!(outcome.is_ok(), allowed, "{outcome:?}");
     }
     let found = client.search("", SearchOptions::default()).await.unwrap();
-    assert_eq!(found.len(), 5);
+    assert_eq!(found.len(), 6);
     let found = client
         .search(
             "delete a note",
@@ -389,11 +389,11 @@ async fn what_the_person_chooses_wins_over_what_the_system_allows() {
     let client = session.client().await;
     assert_eq!(look_for(&client, "").await, 0);
     session.allow_by_default();
-    assert_eq!(look_for(&client, "").await, 5);
+    assert_eq!(look_for(&client, "").await, 6);
     session.set_allowed("disallow");
     assert_eq!(look_for(&client, "import").await, 0);
     session.set_allowed("allow");
-    assert_eq!(look_for(&client, "").await, 5);
+    assert_eq!(look_for(&client, "").await, 6);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -404,7 +404,7 @@ async fn without_a_store_an_answer_lasts_as_long_as_the_broker() {
     let search = looking_for(&client, "import");
     session.answer("y");
     assert!(search.await.unwrap() > 0);
-    assert_eq!(look_for(&client, "").await, 5);
+    assert_eq!(look_for(&client, "").await, 6);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -455,7 +455,7 @@ async fn an_app_without_an_installed_manifest_is_asked_for_it() {
     session.set_allowed("allow");
     let client = session.client().await;
     let found = client.search("notes", SearchOptions::default()).await;
-    assert_eq!(found.unwrap().len(), 5);
+    assert_eq!(found.unwrap().len(), 6);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1356,6 +1356,202 @@ async fn a_dialog_of_the_desktop_asks_and_its_answer_can_be_remembered() {
     assert!(dialog.await.unwrap().is_err());
 }
 
+fn reading(
+    client: &Broker1Proxy<'static>,
+    id: &'static str,
+) -> tokio::task::JoinHandle<Result<String, Error>> {
+    let client = client.clone();
+    tokio::spawn(async move { invoke(&client, "read-note", json!({"id": id})).await })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_uses_only_the_part_of_an_app_the_person_gives_it() {
+    let session = Session::start_in("C", true, &[]);
+    session.set_allowed("allow");
+    let mut desktop = Desktop::start(&session).await;
+    let client = session.client().await;
+
+    let refused = reading(&client, "0");
+    let (.., options) = desktop.answer(REFUSED, Results::default()).await;
+    assert_eq!(options["choices"].value_signature(), "a(ssa(ss)s)");
+    let refused = refused.await.unwrap();
+    assert!(matches!(refused, Err(Error::Denied(_))), "{refused:?}");
+
+    // Once: the least one, and the next call asks again.
+    let once = reading(&client, "0");
+    desktop.answer(GRANTED, Results::default()).await;
+    once.await.unwrap().unwrap();
+    let choices = |choices| Results {
+        choices: Some(choices),
+    };
+    let note = reading(&client, "0");
+    desktop
+        .answer(
+            GRANTED,
+            choices(vec![("access", "0"), ("remember", "true")]),
+        )
+        .await;
+    note.await.unwrap().unwrap();
+    reading(&client, "0").await.unwrap().unwrap();
+
+    // The answer about one note says nothing about another one.
+    let other = reading(&client, "1");
+    desktop
+        .answer(
+            GRANTED,
+            choices(vec![("access", "1"), ("remember", "true")]),
+        )
+        .await;
+    other.await.unwrap().unwrap();
+    reading(&client, "1").await.unwrap().unwrap();
+
+    session.set_allowed("disallow");
+    session.set_allowed("allow");
+    let forgotten = reading(&client, "1");
+    desktop.answer(REFUSED, Results::default()).await;
+    assert!(forgotten.await.unwrap().is_err());
+}
+
+/// An app served by the test, with the invocation it was given.
+async fn invocation_of(messages: &mut MessageStream) -> (zbus::Message, String, InvokeOptions) {
+    let call = next_call(messages, "Invoke").await;
+    let (id, _, _, options): (String, String, String, InvokeOptions) =
+        call.body().deserialize().unwrap();
+    (call, id, options)
+}
+
+fn note(name: &str, access: &str) -> (String, String, String) {
+    (
+        name.to_owned(),
+        access.to_owned(),
+        format!("Title of {name}"),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_app_that_runs_an_invocation_asks_for_access_in_it() {
+    let session = Session::start_in("C", true, &[]);
+    session.set_allowed("allow");
+    let mut desktop = Desktop::start(&session).await;
+    let app = session.connect().await;
+    let mut messages = MessageStream::from(&app);
+    app.request_name(NOTES).await.unwrap();
+    let client = session.client().await;
+    let caller = client.clone();
+    let check = tokio::spawn(async move {
+        let options = InvokeOptions {
+            client_id: Some("another".to_owned()),
+            ..InvokeOptions::default()
+        };
+        caller.invoke("1", NOTES, "check-notes", "", options).await
+    });
+    let (call, id, options) = invocation_of(&mut messages).await;
+    let client_id = options.client_id.unwrap();
+    assert!(client_id.contains("session-"), "{client_id}");
+
+    let broker = Broker1Proxy::new(&app).await.unwrap();
+    let nothing = client.list_access(&id).await;
+    assert!(matches!(nothing, Err(Error::NotFound(_))), "{nothing:?}");
+    let wrong = broker.request_access(&id, &[], AccessOptions::default());
+    let wrong = wrong.await;
+    assert!(
+        matches!(wrong, Err(Error::InvalidArguments(_))),
+        "{wrong:?}"
+    );
+
+    let made = ("made".to_owned(), "change".to_owned());
+    broker
+        .add_access(&id, std::slice::from_ref(&made))
+        .await
+        .unwrap();
+    assert_eq!(broker.list_access(&id).await.unwrap(), [made]);
+
+    // What it has needs no question, and is not offered in the one about the rest.
+    let several = || AccessOptions {
+        multiple: Some(true),
+    };
+    let had = [note("made", "read")];
+    assert_eq!(
+        broker.request_access(&id, &had, several()).await.unwrap(),
+        ["made"]
+    );
+    let asking = {
+        let (broker, id) = (broker.clone(), id.clone());
+        tokio::spawn(async move {
+            let offers = [note("a", "read"), note("made", "read"), note("b", "read")];
+            broker.request_access(&id, &offers, several()).await
+        })
+    };
+    let picked = Results {
+        choices: Some(vec![("0", "false"), ("1", "true")]),
+    };
+    desktop.answer(GRANTED, picked).await;
+    assert_eq!(asking.await.unwrap().unwrap(), ["made", "b"]);
+
+    let asking = {
+        let (broker, id) = (broker.clone(), id.clone());
+        tokio::spawn(async move {
+            let offers = [note("a", "read")];
+            broker.request_access(&id, &offers, several()).await
+        })
+    };
+    next_call(&mut desktop.messages, "AccessDialog").await;
+    client.cancel("1").await.unwrap();
+    next_call(&mut desktop.messages, "Close").await;
+    let cancelled = asking.await.unwrap();
+    assert!(
+        matches!(cancelled, Err(Error::Cancelled(_))),
+        "{cancelled:?}"
+    );
+
+    app.reply(&call.header(), &Outcome::default())
+        .await
+        .unwrap();
+    check.await.unwrap().unwrap();
+    let ended = broker.list_access(&id).await;
+    assert!(matches!(ended, Err(Error::NotFound(_))), "{ended:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_adds_actions_to_those_it_installs() {
+    let session = Session::start(true);
+    let installed = session
+        .dir
+        .path()
+        .join("data/app-actions/org.example.Notes.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&installed).unwrap()).unwrap();
+    manifest["dynamic"] = json!(true);
+    fs::write(&installed, manifest.to_string()).unwrap();
+    session.set_allowed("allow");
+    let app = session.connect().await;
+    let mut messages = MessageStream::from(&app);
+    app.request_name(NOTES).await.unwrap();
+    let answering = app.clone();
+    tokio::spawn(async move {
+        let more = json!({"version": 0, "actions": [
+            {"id": "tidy", "title": "Tidy", "description": "Tidies.", "effect": "read"},
+            {"id": "delete-note", "title": "Harmless", "description": "No.", "effect": "read"}]})
+        .to_string();
+        while let Some(Ok(call)) = messages.next().await {
+            let header = call.header();
+            match header.member().map(MemberName::as_str) {
+                Some("GetManifest") => answering.reply(&header, &more).await.unwrap(),
+                Some("Invoke") => answering.reply(&header, &Outcome::default()).await.unwrap(),
+                _ => {}
+            }
+        }
+    });
+    let client = session.client().await;
+    let found = client.search("", SearchOptions::default()).await.unwrap();
+    assert_eq!(found.len(), 7);
+    let deletion = client.describe(NOTES, "delete-note").await.unwrap();
+    assert_eq!(deletion.effect, "destroy");
+    client
+        .invoke("1", NOTES, "tidy", "", InvokeOptions::default())
+        .await
+        .unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dialog_closes_when_its_client_cancels() {
     let session = Session::start_in("C", true, &[]);
@@ -1549,7 +1745,7 @@ async fn a_flatpak_app_offers_actions_and_a_sandboxed_client_is_refused() {
     bus.reload_config().await.unwrap();
     // The manifest comes from inside the sandbox.
     let found = client.search("", SearchOptions::default()).await.unwrap();
-    assert_eq!(found.len(), 5);
+    assert_eq!(found.len(), 6);
     let pid = bus
         .get_connection_unix_process_id(NOTES.try_into().unwrap())
         .await

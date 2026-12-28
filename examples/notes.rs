@@ -7,7 +7,10 @@ use std::os::fd::OwnedFd;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use app_actions::{Error, InvokeOptions, Outcome, parse_arguments, provider_path, require_broker};
+use app_actions::{
+    AccessOptions, Broker1Proxy, Error, InvokeOptions, Outcome, parse_arguments, provider_path,
+    require_broker,
+};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
@@ -55,6 +58,10 @@ impl Notes {
         let arguments = parse_arguments(arguments)?;
         match action {
             "search-notes" => Ok(self.search(text(&arguments, "query")?)),
+            "read-note" => {
+                self.read(connection, invocation, text(&arguments, "id")?)
+                    .await
+            }
             "delete-note" => self.delete(text(&arguments, "id")?),
             "import-notes" => self.import(&arguments, options),
             "export-notes" => self.export(),
@@ -111,6 +118,33 @@ impl Notes {
             data: Some(json!({"notes": found}).to_string()),
             files: None,
         }
+    }
+
+    /// The person decides, with the broker, and this app does what they said.
+    async fn read(
+        &self,
+        connection: &Connection,
+        invocation: &str,
+        id: &str,
+    ) -> Result<Outcome, Error> {
+        let note = id
+            .parse()
+            .ok()
+            .and_then(|id: usize| locked(&self.notes).get(id).cloned())
+            .ok_or_else(|| Error::NotFound(format!("no note “{id}”")))?;
+        let read = "read".to_owned();
+        let offers = [
+            (format!("note/{id}"), read.clone(), note.clone()),
+            ("notes".to_owned(), read, "Every note".to_owned()),
+        ];
+        let granted = Broker1Proxy::new(connection)
+            .await?
+            .request_access(invocation, &offers, AccessOptions::default())
+            .await?;
+        if granted.is_empty() {
+            return Err(Error::Denied("the person did not allow it".to_owned()));
+        }
+        Ok(said(note))
     }
 
     fn delete(&self, id: &str) -> Result<Outcome, Error> {

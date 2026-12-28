@@ -20,6 +20,9 @@ pub const PROVIDER_INTERFACE: &str = "io.github.app_actions.Provider1";
 /// more descriptors.
 pub const MOST_FILES: usize = 16;
 
+/// Offers of one request for access: more would not fit in a question.
+pub const MOST_OFFERS: usize = 16;
+
 /// Name, media type and descriptor open for reading.
 pub type PassedFile = (String, String, OwnedFd);
 
@@ -39,9 +42,24 @@ pub enum Error {
 #[zbus(signature = "a{sv}", rename_all = "kebab-case")]
 pub struct InvokeOptions {
     pub client_name: Option<String>,
+    /// Tells clients apart, also after an update. Only the broker sets it.
+    pub client_id: Option<String>,
     /// Lets the app bring its window to the front.
     pub activation_token: Option<String>,
     pub files: Option<Vec<PassedFile>>,
+}
+
+/// Resource, access and the title the person sees.
+pub type Offer = (String, String, String);
+
+/// Resource and access.
+pub type Grant = (String, String);
+
+#[derive(Debug, Default, SerializeDict, DeserializeDict, Type)]
+#[zbus(signature = "a{sv}", rename_all = "kebab-case")]
+pub struct AccessOptions {
+    /// Lets the person choose more than one offer.
+    pub multiple: Option<bool>,
 }
 
 #[derive(Debug, Default, SerializeDict, DeserializeDict, Type)]
@@ -125,6 +143,15 @@ pub trait Broker1 {
         options: InvokeOptions,
     ) -> Result<Outcome, Error>;
     fn cancel(&self, invocation: &str) -> Result<(), Error>;
+    /// For the app that runs `invocation`, as the two below.
+    fn request_access(
+        &self,
+        invocation: &str,
+        offers: &[Offer],
+        options: AccessOptions,
+    ) -> Result<Vec<String>, Error>;
+    fn list_access(&self, invocation: &str) -> Result<Vec<Grant>, Error>;
+    fn add_access(&self, invocation: &str, created: &[Grant]) -> Result<(), Error>;
     #[zbus(signal)]
     fn progress(&self, invocation: String, fraction: f64, message: String) -> zbus::Result<()>;
     #[zbus(signal)]

@@ -12,6 +12,8 @@ use zbus::zvariant::OwnedVariant;
 const TABLE: &str = "app-actions";
 /// The entry with the choice about each app.
 const OFFER: &str = "offer";
+/// The entry of an app with what each client may use.
+const ACCESS: &str = ":access";
 const ALLOWED: &str = "yes";
 const REFUSED: &str = "no";
 
@@ -187,7 +189,60 @@ impl Remembered {
     }
 }
 
-/// Forgets every answer about the actions of an app.
+/// Where the resources one client may use of one app are kept.
+#[derive(Debug)]
+pub(crate) struct GrantStore {
+    store: PermissionStoreProxy<'static>,
+    entry: String,
+    client: String,
+    exists: bool,
+}
+
+impl GrantStore {
+    /// The store and what it holds.
+    pub(crate) async fn open(
+        connection: &Connection,
+        app: &str,
+        client: &str,
+    ) -> zbus::Result<(Self, Vec<String>)> {
+        let store = PermissionStoreProxy::new(connection).await?;
+        // No action can have this name.
+        let entry = format!("{app}/{ACCESS}");
+        let (saved, exists) = match store.get_permission(TABLE, &entry, client).await {
+            Ok(saved) => (saved, true),
+            Err(error) if is_missing(&error) => (Vec::new(), false),
+            Err(error) if is_empty(&error) => (Vec::new(), true),
+            Err(error) => return Err(error),
+        };
+        let client = client.to_owned();
+        Ok((
+            Self {
+                store,
+                entry,
+                client,
+                exists,
+            },
+            saved,
+        ))
+    }
+
+    pub(crate) fn exists(&self) -> bool {
+        self.exists
+    }
+
+    /// Does nothing without a store: the app asks again the next time.
+    pub(crate) async fn save(&self, kept: &[String]) -> zbus::Result<()> {
+        if !self.exists {
+            return Ok(());
+        }
+        let kept: Vec<&str> = kept.iter().map(String::as_str).collect();
+        self.store
+            .set_permission(TABLE, true, &self.entry, &self.client, &kept)
+            .await
+    }
+}
+
+/// Forgets every answer about the actions of an app and what it holds.
 pub(crate) async fn forget(connection: &Connection, app: &str) -> zbus::Result<()> {
     let store = PermissionStoreProxy::new(connection).await?;
     let actions = match store.list(TABLE).await {

@@ -3,8 +3,10 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use zbus::names::OwnedUniqueName;
+
+use crate::registry::App;
 
 type Key = (OwnedUniqueName, String);
 
@@ -24,7 +26,34 @@ struct Call {
     /// The invocation as the provider knows it.
     id: String,
     provider: Option<OwnedUniqueName>,
+    asking: Option<Arc<Asking>>,
     cancel: Arc<Notify>,
+    /// Closed when the invocation ends.
+    cancelled: watch::Sender<bool>,
+}
+
+/// On whose behalf an app runs an action.
+#[derive(Debug)]
+pub(crate) struct Asking {
+    pub(crate) app: App,
+    pub(crate) client_id: String,
+    pub(crate) client_name: String,
+    pub(crate) process: String,
+}
+
+/// An invocation as the app that runs it sees it.
+#[derive(Debug)]
+pub(crate) struct Ongoing {
+    pub(crate) asking: Arc<Asking>,
+    cancelled: watch::Receiver<bool>,
+}
+
+impl Ongoing {
+    /// Waits until the invocation ends or its client cancels it.
+    pub(crate) async fn over(&mut self) {
+        // An error says that the invocation is gone.
+        let _ended = self.cancelled.wait_for(|cancelled| *cancelled).await;
+    }
 }
 
 /// Forgets the invocation when dropped.
@@ -56,7 +85,9 @@ impl Running {
             Call {
                 id: id.clone(),
                 provider: None,
+                asking: None,
                 cancel: Arc::clone(&cancel),
+                cancelled: watch::Sender::new(false),
             },
         );
         Some(Started {
@@ -81,14 +112,21 @@ impl Running {
         self.state()
             .calls
             .iter()
-            .find(|(_, call)| {
-                call.id == id
-                    && call
-                        .provider
-                        .as_ref()
-                        .is_some_and(|p| p.as_str() == provider)
-            })
+            .find(|(_, call)| call.runs_in(provider, id))
             .map(|(key, _)| key.clone())
+    }
+
+    /// The invocation, if `provider` is the one running it.
+    pub(crate) fn ongoing(&self, provider: &str, id: &str) -> Option<Ongoing> {
+        let state = self.state();
+        let call = state
+            .calls
+            .values()
+            .find(|call| call.runs_in(provider, id))?;
+        Some(Ongoing {
+            asking: Arc::clone(call.asking.as_ref()?),
+            cancelled: call.cancelled.subscribe(),
+        })
     }
 
     fn cancel_where(&self, chosen: impl Fn(&Key) -> bool) -> bool {
@@ -96,6 +134,7 @@ impl Running {
         for (key, call) in &self.state().calls {
             if chosen(key) {
                 call.cancel.notify_one();
+                call.cancelled.send_replace(true);
                 any = true;
             }
         }
@@ -107,10 +146,21 @@ impl Running {
     }
 }
 
+impl Call {
+    fn runs_in(&self, provider: &str, id: &str) -> bool {
+        self.id == id
+            && self
+                .provider
+                .as_ref()
+                .is_some_and(|running| running.as_str() == provider)
+    }
+}
+
 impl Started {
-    pub(crate) fn runs_in(&self, provider: OwnedUniqueName) {
+    pub(crate) fn runs_in(&self, provider: OwnedUniqueName, asking: Asking) {
         if let Some(call) = self.running.state().calls.get_mut(&self.key) {
             call.provider = Some(provider);
+            call.asking = Some(Arc::new(asking));
         }
     }
 }

@@ -7,23 +7,19 @@ use std::path::{Path, PathBuf};
 use zbus::Connection;
 use zbus::{DeserializeDict, ObjectPath, OwnedObjectPath, SerializeDict, Type};
 
-use crate::consent::{Answer, Question};
+use crate::consent::{About, Answer, Question, Reply};
 use crate::registry::group;
 
 const ACCESS: &str = "org.freedesktop.impl.portal.Access";
 const GRANTED: u32 = 0;
 const REFUSED: u32 = 1;
 const REMEMBER: &str = "remember";
+const ACCESS_CHOICE: &str = "access";
 /// The GTK dialog takes its title as a format string, so no text of others goes there.
 const TITLE: &str = "Allow this?";
 
 /// Id, label, options and initial value; one without options is a check box.
-type Choice = (
-    &'static str,
-    &'static str,
-    Vec<(&'static str, &'static str)>,
-    &'static str,
-);
+type Choice = (String, String, Vec<(String, String)>, String);
 
 #[derive(Debug, SerializeDict, Type)]
 #[zbus(signature = "a{sv}")]
@@ -106,7 +102,7 @@ pub(crate) async fn ask(
     number: u64,
     question: &Question<'_>,
     offer_to_remember: bool,
-) -> zbus::Result<Answer> {
+) -> zbus::Result<Reply> {
     let sender = connection
         .unique_name()
         .map(|name| name.trim_start_matches(':').replace('.', "_"))
@@ -114,13 +110,18 @@ pub(crate) async fn ask(
     let handle = OwnedObjectPath::try_from(format!(
         "/org/freedesktop/portal/desktop/request/{sender}/app_actions_{number}"
     ))?;
+    let mut choices = offered(&question.about);
+    if offer_to_remember {
+        let label = match question.about {
+            About::Access { .. } => "Do not ask again for this from this program",
+            _ => "Do not ask again for this action from this program",
+        };
+        choices.push(check_box(REMEMBER.to_owned(), label.to_owned()));
+    }
     let options = DialogOptions {
         deny_label: "Don’t Allow",
         grant_label: "Allow",
-        choices: offer_to_remember.then(|| {
-            let label = "Do not ask again for this action from this program";
-            vec![(REMEMBER, label, Vec::new(), "false")]
-        }),
+        choices: (!choices.is_empty()).then_some(choices),
     };
     let access = AccessProxy::builder(connection)
         .destination(backend.to_owned())
@@ -145,17 +146,63 @@ pub(crate) async fn ask(
         .await;
     dialog.open = false;
     let (response, results) = answer?;
-    let remember = results
-        .choices
-        .into_iter()
-        .flatten()
-        .any(|(id, value)| id == REMEMBER && value == "true");
-    Ok(match (response, remember && offer_to_remember) {
+    let results = results.choices.unwrap_or_default();
+    let is_on = |id: &str| {
+        results
+            .iter()
+            .any(|(choice, value)| choice == id && value == "true")
+    };
+    let answer = match (response, offer_to_remember && is_on(REMEMBER)) {
         (GRANTED, true) => Answer::Always,
         (GRANTED, false) => Answer::Once,
         (REFUSED, _) => Answer::No,
         _ => Answer::Unanswered,
-    })
+    };
+    let chosen = match question.about {
+        About::Access { offers, .. } if offers.len() == 1 => vec![0],
+        About::Access {
+            offers,
+            multiple: true,
+        } => (0..offers.len())
+            .filter(|place| is_on(&place.to_string()))
+            .collect(),
+        // A desktop that does not show the choices leaves the least one.
+        About::Access { .. } => {
+            let place = results
+                .iter()
+                .find(|(choice, _)| choice == ACCESS_CHOICE)
+                .map_or(Some(0), |(_, value)| value.parse().ok());
+            place.into_iter().collect()
+        }
+        _ => Vec::new(),
+    };
+    Ok(Reply { answer, chosen })
+}
+
+fn check_box(id: String, label: String) -> Choice {
+    (id, label, Vec::new(), "false".to_owned())
+}
+
+/// The offers of a request for access: a list to pick one from, or a check box for each.
+fn offered(about: &About<'_>) -> Vec<Choice> {
+    let About::Access { offers, multiple } = about else {
+        return Vec::new();
+    };
+    let labels = offers
+        .iter()
+        .enumerate()
+        .map(|(place, offer)| (place.to_string(), without_markup(&offer.wish())));
+    match offers.len() {
+        // The question itself says what it is.
+        1 => Vec::new(),
+        _ if *multiple => labels.map(|(id, label)| check_box(id, label)).collect(),
+        _ => vec![(
+            ACCESS_CHOICE.to_owned(),
+            "Allow it to".to_owned(),
+            labels.collect(),
+            "0".to_owned(),
+        )],
+    }
 }
 
 /// Some desktops read these labels as rich text, where a tag or an entity could hide words.

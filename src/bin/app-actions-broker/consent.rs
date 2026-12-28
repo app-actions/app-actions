@@ -12,6 +12,7 @@ use serde_json::Value;
 use tokio::sync::{Mutex, mpsc};
 use zbus::Connection;
 
+use crate::access::Offered;
 use crate::portal;
 
 /// Enough to recognize a value without pushing the buttons out of the screen.
@@ -38,6 +39,28 @@ pub(crate) enum About<'a> {
         arguments: &'a Value,
         files: Vec<(&'a str, PathBuf)>,
     },
+    /// Part of what the app holds, from the least to the most.
+    Access {
+        offers: &'a [&'a Offered],
+        /// More than one may be chosen, and none is chosen from the start.
+        multiple: bool,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Reply {
+    pub(crate) answer: Answer,
+    /// The offers chosen, by their place. Empty in a question without offers.
+    pub(crate) chosen: Vec<usize>,
+}
+
+impl From<Answer> for Reply {
+    fn from(answer: Answer) -> Self {
+        Self {
+            answer,
+            chosen: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,7 +104,7 @@ impl Consent {
     }
 
     /// A question that cannot be shown is refused.
-    pub(crate) async fn ask(&self, question: &Question<'_>, offer_to_remember: bool) -> Answer {
+    pub(crate) async fn ask(&self, question: &Question<'_>, offer_to_remember: bool) -> Reply {
         let _turn = self.asking.lock().await;
         if !self.terminal_only
             && let Some(backend) = portal::backend()
@@ -95,7 +118,7 @@ impl Consent {
                 offer_to_remember,
             );
             match shown.await {
-                Ok(answer) => return answer,
+                Ok(reply) => return reply,
                 Err(error) => eprintln!("{backend} did not show the question: {error}"),
             }
         }
@@ -103,7 +126,7 @@ impl Consent {
             return terminal.ask(question, offer_to_remember).await;
         }
         eprintln!("refused, there is no way to ask: {}", question.summary());
-        Answer::Unanswered
+        Answer::Unanswered.into()
     }
 }
 
@@ -141,17 +164,21 @@ impl Terminal {
     }
 
     /// A closed terminal refuses.
-    async fn ask(&self, question: &Question<'_>, offer_to_remember: bool) -> Answer {
+    async fn ask(&self, question: &Question<'_>, offer_to_remember: bool) -> Reply {
         let mut lines = self.lines.lock().await;
         // What was typed before the question is not an answer to it.
         if let Err(error) = self.forget_typed(&mut lines).await {
             eprintln!("refused, the terminal cannot be read: {error}");
-            return Answer::Unanswered;
+            return Answer::Unanswered.into();
         }
-        let answers = if offer_to_remember {
-            "y/N/always"
-        } else {
-            "y/N"
+        let answers = match (&question.about, offer_to_remember) {
+            (About::Access { multiple, .. }, _) => {
+                let numbers = if *multiple { "numbers" } else { "number" };
+                let always = if offer_to_remember { " [always]" } else { "" };
+                format!("{numbers}{always}, or N")
+            }
+            (_, true) => "y/N/always".to_owned(),
+            (_, false) => "y/N".to_owned(),
         };
         eprint!(
             "\n{}\n{}\nAllow? [{answers}]\n",
@@ -161,12 +188,41 @@ impl Terminal {
         let mut withdrawn = Withdrawn(true);
         let answer = lines.recv().await;
         withdrawn.0 = false;
-        match answer.as_deref().map(str::trim) {
-            Some("y" | "yes") => Answer::Once,
-            Some("always") if offer_to_remember => Answer::Always,
-            None => Answer::Unanswered,
+        let Some(answer) = answer.as_deref().map(str::trim) else {
+            return Answer::Unanswered.into();
+        };
+        if let About::Access { offers, multiple } = question.about {
+            return numbered(answer, offers.len(), multiple, offer_to_remember);
+        }
+        match answer {
+            "y" | "yes" => Answer::Once,
+            "always" if offer_to_remember => Answer::Always,
             _ => Answer::No,
         }
+        .into()
+    }
+}
+
+/// Reads the numbers of the offers chosen. Anything else refuses them all.
+fn numbered(answer: &str, offers: usize, multiple: bool, offer_to_remember: bool) -> Reply {
+    let mut words: Vec<&str> = answer.split([' ', ',']).filter(|w| !w.is_empty()).collect();
+    let always = offer_to_remember && words.last() == Some(&"always");
+    if always {
+        words.pop();
+    }
+    let numbers: Option<Vec<usize>> = words
+        .iter()
+        .map(|word| {
+            let place = word.parse::<usize>().ok()?.checked_sub(1)?;
+            (place < offers).then_some(place)
+        })
+        .collect();
+    match numbers {
+        Some(chosen) if chosen.len() == 1 || (multiple && !chosen.is_empty()) => Reply {
+            answer: if always { Answer::Always } else { Answer::Once },
+            chosen,
+        },
+        _ => Answer::No.into(),
     }
 }
 
@@ -229,6 +285,14 @@ impl Question<'_> {
             About::Action { title, .. } => {
                 format!("“{client}” wants to run “{}” in {app}", shown(title))
             }
+            About::Access {
+                offers: [offer], ..
+            } => {
+                format!("“{client}” wants to {} in {app}", offer.wish())
+            }
+            About::Access { .. } => {
+                format!("“{client}” wants to use something you have in {app}")
+            }
         }
     }
 
@@ -236,6 +300,23 @@ impl Question<'_> {
         let mut lines = vec![format!("Program: {}", shown(self.process))];
         let mut most_lines = MOST_LINES;
         match &self.about {
+            About::Access { offers, multiple } => {
+                lines.push(
+                    if *multiple {
+                        "Choose what it may use. It does not learn about the rest."
+                    } else {
+                        "Choose how much it may use."
+                    }
+                    .to_owned(),
+                );
+                most_lines = most_lines.max(lines.len() + offers.len());
+                lines.extend(
+                    offers
+                        .iter()
+                        .enumerate()
+                        .map(|(place, offer)| format!("{}. {}", place + 1, offer.wish())),
+                );
+            }
             About::App => lines.push(WHAT_ALLOWING_DOES.to_owned()),
             About::Found { query, .. } => lines.extend([
                 format!("It searched for: {}", shown(query)),
@@ -274,7 +355,7 @@ impl Question<'_> {
 }
 
 /// Printable and short, saying how much is left out.
-fn shown(text: &str) -> String {
+pub(crate) fn shown(text: &str) -> String {
     match text.char_indices().nth(LONGEST_VALUE) {
         Some((end, _)) => format!(
             "{}… ({} more characters)",
@@ -327,6 +408,22 @@ mod tests {
         assert_eq!(question.details().lines().count(), 3);
         let shown = question.summary() + &question.details();
         assert!(!shown.contains(['\u{1b}', '\u{202e}', '\u{9b}', '\r']));
+    }
+
+    #[test]
+    fn only_numbers_of_offers_choose_something() {
+        let chosen = |answer, multiple| numbered(answer, 3, multiple, true).chosen;
+        assert_eq!(chosen("2", false), [1]);
+        assert_eq!(chosen("1, 3 always", true), [0, 2]);
+        for refused in ["", "y", "always", "0", "4", "1 2", "1 x"] {
+            assert_eq!(
+                numbered(refused, 3, false, true).answer,
+                Answer::No,
+                "{refused}"
+            );
+        }
+        assert_eq!(numbered("1 always", 3, false, true).answer, Answer::Always);
+        assert_eq!(numbered("1 always", 3, false, false).answer, Answer::No);
     }
 
     #[test]

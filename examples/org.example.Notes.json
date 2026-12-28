@@ -21,6 +21,26 @@
       }
     },
     {
+      "id": "read-note",
+      "title": "Read Note",
+      "title[es]": "Leer nota",
+      "description": "Returns the text of one note. The person chooses whether you may read it.",
+      "effect": "read",
+      "input": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The id that search-notes returns."
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
       "id": "delete-note",
       "title": "Delete Note",
       "title[es]": "Eliminar nota",

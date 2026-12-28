@@ -1,6 +1,7 @@
 //! Reference broker of the App Actions draft. It asks for permission in a dialog
 //! of the desktop or, where there is none, on its terminal.
 
+mod access;
 mod broker;
 mod consent;
 mod folders;
@@ -97,6 +98,7 @@ async fn serve(registry: Registry, terminal_only: bool) -> Result<(), Box<dyn Er
         running: Arc::clone(&running),
         consent: Consent::new(connection.clone(), terminal_only)?,
         offering: tokio::sync::Mutex::default(),
+        granting: tokio::sync::Mutex::default(),
     };
     connection.object_server().at(BROKER_PATH, broker).await?;
     let progress = provider_signals(&connection, "Progress").await?;

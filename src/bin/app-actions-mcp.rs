@@ -200,8 +200,8 @@ impl Bridge {
         };
         let options = InvokeOptions {
             client_name: self.client.get().cloned(),
-            activation_token: None,
             files: (!files.is_empty()).then_some(files),
+            ..InvokeOptions::default()
         };
         let outcome = self
             .broker
