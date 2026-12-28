@@ -16,8 +16,9 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 const PROTOCOLS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
-const DEFAULT_LIMIT: u32 = 10;
-const MOST_RESULTS: u32 = 50;
+/// Actions in one page of a search.
+const DEFAULT_LIMIT: usize = 10;
+const MOST_RESULTS: usize = 50;
 /// What a progress goes up by when the app says no more than before.
 const SMALLEST_STEP: f64 = 1e-6;
 /// How long a file from an app is kept.
@@ -137,14 +138,14 @@ impl Bridge {
     }
 
     async fn search(&self, arguments: &Value) -> Result<Value, String> {
-        let limit = arguments["limit"]
-            .as_u64()
-            .and_then(|limit| u32::try_from(limit).ok())
+        let limit = count(arguments, "limit")?
             .unwrap_or(DEFAULT_LIMIT)
-            .min(MOST_RESULTS);
+            .clamp(1, MOST_RESULTS);
+        let offset = count(arguments, "offset")?.unwrap_or_default();
+        // With no limit, to tell how many there are.
         let options = SearchOptions {
-            limit: Some(limit),
-            ask: Some(true),
+            // The person was asked for the first page.
+            ask: Some(offset == 0),
             client_name: self.client.get().cloned(),
             ..SearchOptions::default()
         };
@@ -156,12 +157,19 @@ impl Bridge {
             .map_err(|error| explained(&error))?;
         let actions: Vec<Value> = found
             .iter()
+            .skip(offset)
+            .take(limit)
             .map(|found| {
                 json!({"app": found.app, "app_name": found.app_name, "action": found.action,
                     "title": found.title, "effect": found.effect})
             })
             .collect();
-        Ok(structured(&json!({"actions": actions})))
+        let next = offset.saturating_add(actions.len());
+        let mut page = json!({"actions": actions, "total": found.len()});
+        if next < found.len() {
+            page["next_offset"] = json!(next);
+        }
+        Ok(structured(&page))
     }
 
     async fn describe(&self, arguments: &Value) -> Result<Value, String> {
@@ -336,6 +344,19 @@ fn text<'a>(arguments: &'a Value, name: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("“{name}” is missing"))
 }
 
+/// An error and not a default when it is not a count: a client that pages with a value that
+/// is ignored would get the first page for ever.
+fn count(arguments: &Value, name: &str) -> Result<Option<usize>, String> {
+    match &arguments[name] {
+        Value::Null => Ok(None),
+        given => given
+            .as_u64()
+            .and_then(|given| usize::try_from(given).ok())
+            .map(Some)
+            .ok_or_else(|| format!("“{name}” is not a whole number from 0 up")),
+    }
+}
+
 fn explained(error: &app_actions::Error) -> String {
     if broker_is_missing(error) {
         return "The App Actions broker is not running. Ask the person to start app-actions-broker."
@@ -378,10 +399,11 @@ fn tools() -> Value {
     json!({"tools": [
         {
             "name": "search_actions",
-            "description": "Finds actions of the apps the person allows, the most relevant first. Search for what the person wants to do; they may be asked to allow an app that can do it.",
+            "description": "Finds actions of the apps the person allows, the most relevant first. Search for what the person wants to do; they may be asked to allow an app that can do it. “total” says how many match; when there is a “next_offset”, call again with it as “offset” for the next ones.",
             "inputSchema": {"type": "object", "properties": {
                 "query": {"type": "string", "description": "Words to look for; empty lists everything"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": MOST_RESULTS, "default": DEFAULT_LIMIT},
+                "offset": {"type": "integer", "minimum": 0, "default": 0, "description": "How many to skip: the next_offset of the page before, with the same query"},
             }},
             "annotations": {"readOnlyHint": true},
         },

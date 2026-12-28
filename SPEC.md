@@ -170,6 +170,11 @@ unique in a call. `"format": "file"` anywhere else in `input` has no meaning.
 
 All keys are optional. Large content SHOULD go in `files`, not in `text`.
 
+An action whose result may be long, such as a list or a search, SHOULD return all of it
+or take arguments to get it in parts. A result that leaves something out for its length
+MUST say so, and SHOULD say how to get the rest. The broker MUST NOT shorten a result, and
+a client that does MUST say so.
+
 ### Files an action returns
 
 A provider passes a descriptor, not a path, so that it also works from a sandbox and
@@ -181,8 +186,8 @@ the file as soon as it has that descriptor.
   descriptor is open for writing or is not a regular file open for reading: a pipe
   could keep the client waiting for ever. The message SHOULD say that the action
   ended, since what it changed stays changed.
-- An app with more than 16 files to return SHOULD return the first ones and say in
-  `text` how many it left out.
+- An app with more than 16 files to return SHOULD return the first ones, say in
+  `text` how many it left out and take an argument to get them.
 - The name is a suggestion of the app, and may repeat. A client that saves the file
   MUST NOT use it as a path, MUST NOT replace a file that exists or follow a link in
   its place, and SHOULD drop what hides the file or misleads the person, such as a
@@ -261,7 +266,7 @@ A broker SHOULD install a D-Bus service file, so that the first client starts it
 - `Search` returns `app`, `app-name`, `action`, `title` and `effect`, all `s`,
   for allowed apps only, and `icon` (`s`) when the desktop entry has an `Icon`,
   with the same value. An empty query matches everything. The option `limit`
-  (`u`) caps the answer.
+  (`u`) caps the answer. Without it the broker MUST return every action that matches.
 - Two more options, both `b` and false by default, let a client show actions with
   a single call:
   - `details` adds what `Describe` gives: `description`, `input` and `output`;
@@ -282,7 +287,10 @@ A broker SHOULD install a D-Bus service file, so that the first client starts it
   [desktop entries](https://specifications.freedesktop.org/desktop-entry-spec/latest/localized-keys.html)
   do. The question of section 6 uses the same title. A query SHOULD also match the
   untranslated title.
-- A bridge to a language model MUST set `limit`.
+- A client that shows only some of the actions SHOULD say that there are more. A bridge to
+  a language model SHOULD give them in pages, and MUST tell the model how many there are
+  and let it get the rest. It can search without `limit` and divide the answer, which is
+  small without `details`.
 - `Describe` adds `description`, `input` and `output`, the last two as JSON.
 - The client chooses `invocation`, unique among its own running ones. The broker
   MUST use an ID of its own towards the provider.

@@ -101,7 +101,8 @@ programs.app-actions = {
 
 An AI agent starts `app-actions-mcp`, with no arguments, as an MCP server on stdin
 and stdout. It gets three tools whatever the number of apps: `search_actions`,
-`describe_action` and `run_action`. Files that an action returns go to
+`describe_action` and `run_action`. A search answers in pages and says how many actions
+match, so that the agent can get the rest. Files that an action returns go to
 `~/.cache/app-actions/files/`, and the agent gets their paths. The bridge removes those
 older than a week when it starts.
 

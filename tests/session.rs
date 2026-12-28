@@ -1,6 +1,6 @@
 //! The broker, the example app, the MCP bridge and the `KRunner` runner on a private bus.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
@@ -760,6 +760,47 @@ impl Drop for Agent {
         let _ = self.bridge.kill();
         let _ = self.bridge.wait();
     }
+}
+
+#[test]
+fn an_agent_gets_every_action_of_a_long_search_in_pages() {
+    let session = Session::start(true);
+    let actions: Vec<Value> = (0..108)
+        .map(|n| {
+            json!({"id": format!("action-{n}"), "title": "Act", "description": "Acts.",
+                "effect": "read"})
+        })
+        .collect();
+    let installed = session
+        .dir
+        .path()
+        .join("data/app-actions/org.example.Notes.json");
+    fs::write(
+        installed,
+        json!({"version": 0, "actions": actions}).to_string(),
+    )
+    .unwrap();
+    session.set_allowed("allow");
+    let mut agent = Agent::start(&session);
+    let mut seen = HashSet::new();
+    let mut sizes = Vec::new();
+    let mut offset = json!(0);
+    while !offset.is_null() {
+        let page = json!({"query": "", "limit": 50, "offset": offset});
+        agent.call(1, "search_actions", &page);
+        let answer = agent.next();
+        let page = &answer["result"]["structuredContent"];
+        assert_eq!(page["total"], 108, "{answer}");
+        let actions = page["actions"].as_array().unwrap();
+        sizes.push(actions.len());
+        seen.extend(actions.iter().map(|action| action["action"].to_string()));
+        offset = page["next_offset"].clone();
+    }
+    assert_eq!(sizes, [50, 50, 8]);
+    assert_eq!(seen.len(), 108);
+
+    agent.call(2, "search_actions", &json!({"offset": "50"}));
+    assert_eq!(agent.next()["result"]["isError"], true);
 }
 
 #[test]
