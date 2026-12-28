@@ -9,9 +9,11 @@ use std::time::Duration;
 
 use app_actions::locale::Locale;
 use app_actions::manifest::{Action, Effect};
+use app_actions::search::{Fit, Names, Word, folded};
 use app_actions::{
-    AccessOptions, Description, Error, Grant, InvokeOptions, MOST_FILES, Match, Offer, Outcome,
-    PassedFile, Provider1Proxy, SearchOptions, parse_arguments, process_outside_sandbox,
+    AccessOptions, Description, Error, Grant, InvokeOptions, LONGEST_CLIENT_NAME, MOST_FILES,
+    Match, Offer, Outcome, PassedFile, Provider1Proxy, SearchOptions, parse_arguments,
+    process_outside_sandbox,
 };
 use futures_util::StreamExt;
 use rustix::fs::{FileType, OFlags};
@@ -27,13 +29,15 @@ use zbus::{Connection, interface};
 use crate::access::{self, Grants, Offered};
 use crate::consent::{About, Answer, Consent, Question};
 use crate::permissions::{Choices, Memory, Remembered};
-use crate::registry::{App, Registry};
+use crate::registry::{App, Registry, Silent};
 use crate::running::{Asking, Ongoing, Running, Started};
 
 /// How often a cancellation is repeated to an app that does not know the invocation yet.
 const CANCEL_ATTEMPTS: u32 = 6;
 const CANCEL_PAUSE: Duration = Duration::from_millis(50);
 const UNNAMED_CLIENT: &str = "An app without a name";
+/// Bytes of the path of a program in the ID of a client, which has 512 with its name.
+const LONGEST_PROGRAM: usize = 380;
 
 #[derive(Debug)]
 pub(crate) struct Broker {
@@ -42,7 +46,10 @@ pub(crate) struct Broker {
     pub(crate) consent: Consent,
     /// One search at a time asks whether to allow an app.
     pub(crate) offering: Mutex<()>,
-    /// One change at a time to what the clients may use of the apps.
+    /// One request for access at a time asks the person.
+    pub(crate) asking_access: Mutex<()>,
+    /// One change at a time to what the clients may use of the apps. Never held during a
+    /// question.
     pub(crate) granting: Mutex<()>,
 }
 
@@ -70,7 +77,8 @@ impl Broker {
         options: SearchOptions,
     ) -> Result<Vec<Match>, Error> {
         let caller = Caller::admit(connection, &header).await?;
-        let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+        client_name(options.client_name.as_deref())?;
+        let words = Word::all_in(query);
         let shows_all = options.not_allowed == Some(true);
         let may_ask = !shows_all && options.ask == Some(true);
         let choices = self.registry.choices(connection).await?;
@@ -113,7 +121,10 @@ impl Broker {
         if !allowed {
             return Err(not_allowed(&app));
         }
-        let manifest = self.registry.manifest(connection, &app).await?;
+        let manifest = self
+            .registry
+            .manifest(connection, &app, Silent::AskAgain)
+            .await?;
         let action = manifest
             .action(action)
             .ok_or_else(|| unknown(&app, action))?;
@@ -159,7 +170,7 @@ impl Broker {
             app,
             action,
             arguments: &arguments,
-            client_name: options.client_name.as_deref().unwrap_or(UNNAMED_CLIENT),
+            client_name: client_name(options.client_name.as_deref())?,
             files: &files,
         };
         let provider = tokio::select! {
@@ -280,7 +291,10 @@ impl Broker {
         started: &Started,
     ) -> Result<Provider1Proxy<'static>, Error> {
         let app = self.allowed_app(connection, caller, request).await?;
-        let manifest = self.registry.manifest(connection, &app).await?;
+        let manifest = self
+            .registry
+            .manifest(connection, &app, Silent::AskAgain)
+            .await?;
         let action = manifest
             .action(request.action)
             .ok_or_else(|| unknown(&app, request.action))?;
@@ -322,15 +336,28 @@ impl Broker {
         offers: &[Offered],
         multiple: bool,
     ) -> Result<Vec<String>, Error> {
-        // One at a time, so that two calls that need the same ask once.
-        let _turn = self.granting.lock().await;
-        let mut grants = Grants::read(connection, &asking.app.id, &asking.client_id).await?;
-        let (held, missing): (Vec<&Offered>, Vec<&Offered>) =
-            offers.iter().partition(|offer| grants.cover(offer));
+        let read = || Grants::read(connection, &asking.app.id, &asking.client_id);
+        let enough = |grants: &Grants| {
+            let mut held = offers.iter().map(|offer| grants.cover(offer));
+            if multiple {
+                held.all(|held| held)
+            } else {
+                held.any(|held| held)
+            }
+        };
         let resources = |offers: &[&Offered]| -> Vec<String> {
             offers.iter().map(|offer| offer.resource.clone()).collect()
         };
-        if missing.is_empty() || (!multiple && !held.is_empty()) {
+        let mut grants = read().await?;
+        let mut turn = None;
+        if !enough(&grants) {
+            // One at a time, so that two calls that need the same ask once.
+            turn = Some(self.asking_access.lock().await);
+            grants = read().await?;
+        }
+        let (held, missing): (Vec<&Offered>, Vec<&Offered>) =
+            offers.iter().partition(|offer| grants.cover(offer));
+        if turn.is_none() || enough(&grants) {
             return Ok(resources(&held));
         }
         let question = Question {
@@ -353,8 +380,14 @@ impl Broker {
                 .collect(),
         };
         if reply.answer == Answer::Always && !chosen.is_empty() {
-            grants.add(chosen.iter().map(|offer| offer.grant()));
-            if let Err(error) = grants.save().await {
+            let saved = async {
+                let _change = self.granting.lock().await;
+                // The app may have added some during the question.
+                let mut grants = read().await?;
+                grants.add(chosen.iter().map(|offer| offer.grant()));
+                grants.save().await
+            };
+            if let Err(error) = saved.await {
                 eprintln!("the answer was not remembered: {error}");
             }
         }
@@ -375,7 +408,7 @@ impl Broker {
     async fn find(
         &self,
         connection: &Connection,
-        words: &[String],
+        words: &[Word],
         options: &SearchOptions,
         choices: &Choices,
         not_allowed_too: bool,
@@ -390,26 +423,49 @@ impl Broker {
             manifests.spawn(async move {
                 // An app that is not allowed is never started.
                 let manifest = if allowed {
-                    Some(registry.manifest(&connection, &app).await)
+                    Some(registry.manifest(&connection, &app, Silent::LeaveOut).await)
                 } else {
                     registry.installed_manifest(&app)
                 };
                 (app, allowed, manifest)
             });
         }
-        let mut found = Vec::new();
+        let mut offering = Vec::new();
         for (app, allowed, manifest) in manifests.join_all().await {
             match manifest {
                 None => {}
-                Some(Ok(manifest)) => found.extend(manifest.actions.iter().filter_map(|action| {
-                    Some(Found {
-                        relevance: Relevance::of(words, &app, action, &self.registry.locale)?,
-                        action: self.matched(&app, allowed, action, options),
-                    })
-                })),
+                Some(Ok(manifest)) => offering.push((app, allowed, manifest)),
                 Some(Err(error)) => eprintln!("{} is left out: {error}", app.id),
             }
         }
+        let candidates: Vec<(&App, bool, &Action, Described)> = offering
+            .iter()
+            .flat_map(|(app, allowed, manifest)| {
+                manifest.actions.iter().map(move |action| {
+                    let described = Described::new(app, action, &self.registry.locale);
+                    (app, *allowed, action, described)
+                })
+            })
+            .collect();
+        // Only what the client will see counts: the rest must not change its answer.
+        let shows_all = options.not_allowed == Some(true);
+        let misspelled: Vec<bool> = words
+            .iter()
+            .map(|word| {
+                !candidates.iter().any(|(_, allowed, _, described)| {
+                    (*allowed || shows_all) && described.points(word) > 0
+                })
+            })
+            .collect();
+        let mut found: Vec<Found> = candidates
+            .iter()
+            .filter_map(|(app, allowed, action, described)| {
+                Some(Found {
+                    relevance: described.relevance(words, &misspelled)?,
+                    action: self.matched(app, *allowed, action, options),
+                })
+            })
+            .collect();
         found.sort_by(|a, b| {
             b.relevance.score.cmp(&a.relevance.score).then_with(|| {
                 (&a.action.app, &a.action.action).cmp(&(&b.action.app, &b.action.action))
@@ -460,7 +516,7 @@ impl Broker {
                 return Ok(choices.allows(&offer.app));
             }
             let question = Question {
-                client: options.client_name.as_deref().unwrap_or(UNNAMED_CLIENT),
+                client: client_name(options.client_name.as_deref())?,
                 process: &caller.process(),
                 app_id: &offer.app,
                 app: &offer.app_name,
@@ -609,7 +665,14 @@ impl Broker {
 impl Caller {
     /// Names the client in what is remembered about it.
     fn id(&self, client_name: &str) -> String {
-        format!("{client_name} ({})", lasting(&self.program))
+        let program = lasting(&self.program);
+        // The end tells programs apart better than the start.
+        let start = program
+            .char_indices()
+            .map(|(start, _)| start)
+            .find(|start| program.len() - start <= LONGEST_PROGRAM)
+            .unwrap_or_default();
+        format!("{client_name} ({})", &program[start..])
     }
 
     fn process(&self) -> String {
@@ -624,6 +687,18 @@ impl Caller {
         );
         Ok(Self { program, pid })
     }
+}
+
+/// The name to show and remember for a client. A long one is refused: cut, it could be that
+/// of another client.
+fn client_name(given: Option<&str>) -> Result<&str, Error> {
+    let name = given.unwrap_or(UNNAMED_CLIENT);
+    if name.len() > LONGEST_CLIENT_NAME {
+        return Err(Error::InvalidArguments(format!(
+            "the name of the client has more than {LONGEST_CLIENT_NAME} bytes"
+        )));
+    }
+    Ok(name)
 }
 
 /// The path of a program without what an update changes. In the Nix store that is the hash
@@ -696,35 +771,61 @@ async fn departure(
 struct Relevance {
     /// Orders the results.
     score: usize,
-    /// The score without the words that are too short to mean something.
+    /// The score without guesses and without the words that are too short to mean something.
     fit: usize,
     /// A word of the title starts with one of the words that count for `fit`.
     in_title: bool,
 }
 
-impl Relevance {
-    const SHORTEST_WORD: usize = 3;
+/// What a search reads of an action.
+struct Described {
+    names: Names,
+    description: String,
+}
 
-    /// `None` when no word of the query appears. The untranslated title counts too. A
-    /// title weighs more than a description.
-    fn of(words: &[String], app: &App, action: &Action, locale: &Locale) -> Option<Self> {
-        let title =
-            format!("{} {} {}", app.name, action.title_in(locale), action.title).to_lowercase();
-        let description = action.description.to_lowercase();
-        let points = |word: &String| {
-            3 * usize::from(title.contains(word)) + usize::from(description.contains(word))
+impl Described {
+    const SHORTEST_WORD: usize = 3;
+    /// Less than a name that has the word and more than a description that does.
+    const GUESS: usize = 2;
+
+    /// The untranslated title and the ID of the action count too.
+    fn new(app: &App, action: &Action, locale: &Locale) -> Self {
+        let titles = [action.title_in(locale), &action.title, &action.id];
+        Self {
+            names: Names::new(&app.id, &app.name, &titles),
+            description: folded(&action.description),
+        }
+    }
+
+    /// A name weighs more than a description.
+    fn points(&self, word: &Word) -> usize {
+        let name = match self.names.fit(word) {
+            Some(Fit::Start) => 4,
+            Some(Fit::Inside) => 3,
+            None => 0,
         };
-        let score = words.iter().map(points).sum();
+        name + usize::from(word.is_in(&self.description))
+    }
+
+    /// `None` when no word of the query appears. The words in `misspelled` are in no action,
+    /// so one with a typo is enough.
+    fn relevance(&self, words: &[Word], misspelled: &[bool]) -> Option<Relevance> {
+        let guesses = words
+            .iter()
+            .zip(misspelled)
+            .filter(|(word, misspelled)| **misspelled && self.names.resemble(word))
+            .count();
+        let exact: usize = words.iter().map(|word| self.points(word)).sum();
+        let score = exact + guesses * Self::GUESS;
         let telling = || {
             words
                 .iter()
-                .filter(|word| word.chars().count() >= Self::SHORTEST_WORD)
+                .filter(|word| word.letters() >= Self::SHORTEST_WORD)
         };
-        (words.is_empty() || score > 0).then(|| Self {
+        (words.is_empty() || score > 0).then(|| Relevance {
             score,
-            fit: telling().map(points).sum(),
-            in_title: telling()
-                .any(|word| title.split_whitespace().any(|part| part.starts_with(word))),
+            fit: telling().map(|word| self.points(word)).sum(),
+            in_title: telling().any(|word| self.names.fit(word) == Some(Fit::Start)),
         })
     }
 }
@@ -797,5 +898,18 @@ mod tests {
         assert_eq!(store("9z8y-my-agent-1.3.0-rc1"), "my-agent/bin/agent");
         assert_eq!(store("9z8y-agent"), "agent/bin/agent");
         assert_eq!(lasting("/usr/bin/agent (deleted)"), "/usr/bin/agent");
+    }
+
+    #[test]
+    fn the_id_of_a_client_fits_in_what_the_specification_gives_it() {
+        let name = "n".repeat(LONGEST_CLIENT_NAME);
+        let caller = Caller {
+            program: format!("/{}/agent", "ñ".repeat(400)),
+            pid: 1,
+        };
+        let id = caller.id(client_name(Some(&name)).unwrap());
+        assert!(id.len() <= 512, "{}", id.len());
+        assert!(id.ends_with("ñ/agent)"), "{id}");
+        assert!(client_name(Some(&format!("{name}n"))).is_err());
     }
 }

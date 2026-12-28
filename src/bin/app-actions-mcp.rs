@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use app_actions::{
-    Broker1Proxy, InvokeOptions, MOST_FILES, PassedFile, SearchOptions, broker_is_missing, files,
+    Broker1Proxy, InvokeOptions, LONGEST_CLIENT_NAME, MOST_FILES, PassedFile, SearchOptions,
+    broker_is_missing, files,
 };
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -78,7 +79,13 @@ impl Bridge {
         let params = &message["params"];
         let client = &params["clientInfo"];
         if let Some(name) = client["title"].as_str().or(client["name"].as_str()) {
-            let _already_named = self.client.set(name.to_owned());
+            let end = name
+                .char_indices()
+                .map(|(start, letter)| start + letter.len_utf8())
+                .take_while(|end| *end <= LONGEST_CLIENT_NAME)
+                .last()
+                .unwrap_or_default();
+            let _already_named = self.client.set(name[..end].to_owned());
         }
         let version = PROTOCOLS
             .into_iter()

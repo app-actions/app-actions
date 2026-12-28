@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use app_actions::locale::Locale;
 use app_actions::manifest::{Action, Manifest};
@@ -16,6 +16,17 @@ use zbus::names::{BusName, OwnedUniqueName, WellKnownName};
 use crate::permissions::{Choices, Permissions};
 
 const MANIFEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the searches do without an app that did not list its actions.
+const SILENCE: Duration = Duration::from_secs(30);
+
+/// What to do with an app that did not list its actions a moment ago.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Silent {
+    /// For a call about that app.
+    AskAgain,
+    /// For a search, which would keep every other app waiting.
+    LeaveOut,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct App {
@@ -53,6 +64,10 @@ pub(crate) struct Registry {
     pub(crate) permissions: Permissions,
     data_dirs: Vec<PathBuf>,
     asked: Mutex<HashMap<String, Asked>>,
+    /// The apps that did not list their actions, and when.
+    silent: Mutex<HashMap<String, (Version, Instant)>>,
+    /// One question at a time to each app: a launcher searches at every key.
+    turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl Registry {
@@ -63,6 +78,8 @@ impl Registry {
             data_dirs: base.data_home.into_iter().chain(base.data_dirs).collect(),
             permissions: Permissions::new(base.config_dirs),
             asked: Mutex::default(),
+            silent: Mutex::default(),
+            turns: Mutex::default(),
         }
     }
 
@@ -144,24 +161,19 @@ impl Registry {
         &self,
         connection: &Connection,
         app: &App,
+        silent: Silent,
     ) -> Result<Arc<Manifest>, Error> {
         let installed = self.installed_manifest(app).transpose()?;
         let Some(installed) = installed else {
-            return self.asked_manifest(connection, app).await;
+            return self.asked_manifest(connection, app, silent).await;
         };
         if !installed.dynamic {
             return Ok(installed);
         }
-        match self.asked_manifest(connection, app).await {
-            Ok(more) => Ok(Arc::new(installed.with(&more))),
-            Err(error) => {
-                eprintln!(
-                    "only the installed actions of {} are listed: {error}",
-                    app.id
-                );
-                Ok(installed)
-            }
-        }
+        Ok(match self.asked_manifest(connection, app, silent).await {
+            Ok(more) => Arc::new(installed.with(&more)),
+            Err(_already_told) => installed,
+        })
     }
 
     /// The manifest the app tells over D-Bus.
@@ -169,19 +181,51 @@ impl Registry {
         &self,
         connection: &Connection,
         app: &App,
+        silent: Silent,
     ) -> Result<Arc<Manifest>, Error> {
-        if let Some(asked) = self.asked().get(&app.id)
-            && asked.version == app.version
-        {
-            return Ok(Arc::clone(&asked.manifest));
+        if let Some(manifest) = self.known(app) {
+            return Ok(manifest);
+        }
+        let turn = Arc::clone(locked(&self.turns).entry(app.id.clone()).or_default());
+        let _turn = turn.lock().await;
+        // Another call may have asked while this one waited.
+        if let Some(manifest) = self.known(app) {
+            return Ok(manifest);
+        }
+        if silent == Silent::LeaveOut && self.is_silent(app) {
+            return Err(app.lists_nothing());
         }
         let asking = async {
             let owner = app.start(connection).await?;
             self.ask(connection, app, owner).await
         };
-        tokio::time::timeout(MANIFEST_TIMEOUT, asking)
+        let answer = tokio::time::timeout(MANIFEST_TIMEOUT, asking)
             .await
-            .map_err(|_| app.lists_nothing())?
+            .map_err(|_| app.lists_nothing())
+            .flatten();
+        if let Err(error) = &answer {
+            eprintln!("{} did not list its actions: {error}", app.id);
+            let since = (app.version.clone(), Instant::now());
+            locked(&self.silent).insert(app.id.clone(), since);
+        }
+        answer
+    }
+
+    fn known(&self, app: &App) -> Option<Arc<Manifest>> {
+        let asked = locked(&self.asked);
+        let asked = asked.get(&app.id)?;
+        (asked.version == app.version).then(|| Arc::clone(&asked.manifest))
+    }
+
+    fn is_silent(&self, app: &App) -> bool {
+        locked(&self.silent)
+            .get(&app.id)
+            .is_some_and(|(version, since)| *version == app.version && since.elapsed() < SILENCE)
+    }
+
+    /// The app has just started, so it may answer now.
+    pub(crate) fn expect_answer(&self, app_id: &str) {
+        locked(&self.silent).remove(app_id);
     }
 
     async fn ask(
@@ -201,7 +245,8 @@ impl Registry {
             owner,
             manifest: Arc::clone(&manifest),
         };
-        self.asked().insert(app.id.clone(), asked);
+        locked(&self.asked).insert(app.id.clone(), asked);
+        self.expect_answer(&app.id);
         Ok(manifest)
     }
 
@@ -219,7 +264,7 @@ impl Registry {
             .installed_manifest(app)
             .transpose()?
             .is_some_and(|manifest| manifest.action(&action.id).is_some());
-        if is_installed || self.asked().get(&app.id).is_some_and(same_process) {
+        if is_installed || locked(&self.asked).get(&app.id).is_some_and(same_process) {
             return Ok(());
         }
         let asking = self.ask(connection, app, owner.clone());
@@ -237,12 +282,13 @@ impl Registry {
     }
 
     pub(crate) fn forget_asked(&self) {
-        self.asked().clear();
+        locked(&self.asked).clear();
+        locked(&self.silent).clear();
     }
+}
 
-    fn asked(&self) -> std::sync::MutexGuard<'_, HashMap<String, Asked>> {
-        self.asked.lock().unwrap_or_else(PoisonError::into_inner)
-    }
+fn locked<T>(shared: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn parsed(app: &App, text: &str) -> Result<Arc<Manifest>, Error> {

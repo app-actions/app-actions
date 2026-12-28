@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
+use app_actions::search::{Fit, Names, Word, folded};
 use app_actions::{
     Broker1Proxy, Error, InvokeOptions, Match, PassedFile, SearchOptions, broker_is_missing, files,
     process_outside_sandbox,
@@ -157,11 +158,15 @@ impl Runner {
             Err(error) if broker_is_missing(&error) => return Ok(Vec::new()),
             Err(error) => return Err(error),
         };
-        let rows = found.iter().filter_map(|found| {
-            let input = serde_json::from_str(found.input.as_deref()?).ok()?;
-            row(query, found, &input)
-        });
-        Ok(rows.take(MOST_ROWS).collect())
+        let rows = |typos| -> Vec<Row> {
+            let rows = found.iter().filter_map(|found| {
+                let input = serde_json::from_str(found.input.as_deref()?).ok()?;
+                row(query, found, &input, typos)
+            });
+            rows.take(MOST_ROWS).collect()
+        };
+        let exact = rows(false);
+        Ok(if exact.is_empty() { rows(true) } else { exact })
     }
 
     /// `KRunner` calls it just before `Run`, on Wayland.
@@ -357,13 +362,12 @@ async fn open(
     Ok(())
 }
 
-/// Whether every word typed starts a word of the app's name or of the title.
-fn names(query: &str, found: &Match) -> bool {
-    let name = format!("{} {}", found.app_name, found.title).to_lowercase();
-    query
-        .to_lowercase()
-        .split_whitespace()
-        .all(|typed| name.split_whitespace().any(|word| word.starts_with(typed)))
+/// Whether every word typed starts a name of the app or a word of the title.
+fn names(query: &str, found: &Match, typos: bool) -> bool {
+    let names = Names::new(&found.app, &found.app_name, &[&found.title]);
+    Word::all_in(query)
+        .iter()
+        .all(|word| names.fit(word) == Some(Fit::Start) || (typos && names.resemble(word)))
 }
 
 /// What follows the title in the query. Each word of the title may be shortened.
@@ -371,7 +375,7 @@ fn value_after<'a>(query: &'a str, title: &str) -> Option<&'a str> {
     let mut rest = query.trim();
     for word in title.split_whitespace() {
         let (typed, after) = rest.split_once(char::is_whitespace)?;
-        if !word.to_lowercase().starts_with(&typed.to_lowercase()) {
+        if !folded(word).starts_with(&folded(typed)) {
             return None;
         }
         rest = after.trim_start();
@@ -380,10 +384,10 @@ fn value_after<'a>(query: &'a str, title: &str) -> Option<&'a str> {
 }
 
 /// `None` when one line of text cannot give what the action requires.
-fn row(query: &str, found: &Match, input: &Value) -> Option<Row> {
+fn row(query: &str, found: &Match, input: &Value, typos: bool) -> Option<Row> {
     let required = input["required"].as_array().map_or(&[][..], Vec::as_slice);
     let (arguments, title, relevance) = match required {
-        [] if names(query, found) => (json!({}), found.title.clone(), 0.7),
+        [] if names(query, found, typos) => (json!({}), found.title.clone(), 0.7),
         [Value::String(name)] => {
             let typed = value_after(query, &found.title)?;
             let value = value_of(typed, &input["properties"][name])?;
@@ -463,7 +467,7 @@ mod tests {
     }
 
     fn arguments(query: &str, input: &Value) -> Option<Value> {
-        let (id, ..) = row(query, &found("Set Volume"), input)?;
+        let (id, ..) = row(query, &found("Set Volume"), input, false)?;
         Some(serde_json::from_str::<Choice>(&id).unwrap().arguments)
     }
 
@@ -492,6 +496,8 @@ mod tests {
             assert_eq!(arguments(query, &input), Some(json!({})), "{query}");
         }
         assert_eq!(arguments("volume 5", &input), None);
+        assert_eq!(arguments("volmue", &input), None);
+        assert!(row("volmue", &found("Set Volume"), &input, true).is_some());
     }
 
     #[test]

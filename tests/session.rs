@@ -8,11 +8,12 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use app_actions::{
-    AccessOptions, BROKER_NAME, BROKER_PATH, Broker1Proxy, Error, InvokeOptions, MOST_FILES,
-    Outcome, PROVIDER_INTERFACE, PassedFile, Provider1Proxy, SearchOptions, provider_path,
+    AccessOptions, BROKER_NAME, BROKER_PATH, Broker1Proxy, Error, InvokeOptions,
+    LONGEST_CLIENT_NAME, MOST_FILES, Outcome, PROVIDER_INTERFACE, PassedFile, Provider1Proxy,
+    SearchOptions, provider_path,
 };
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -1537,6 +1538,14 @@ async fn only_the_app_that_runs_an_invocation_asks_for_access_in_it() {
         })
     };
     next_call(&mut desktop.messages, "AccessDialog").await;
+    // An open question keeps nobody waiting who needs none.
+    let meanwhile = async {
+        let more = ("more".to_owned(), "read".to_owned());
+        broker.add_access(&id, &[more]).await.unwrap();
+        broker.request_access(&id, &had, several()).await.unwrap()
+    };
+    let meanwhile = tokio::time::timeout(PATIENCE, meanwhile).await;
+    assert_eq!(meanwhile.unwrap(), ["made"]);
     client.cancel("1").await.unwrap();
     next_call(&mut desktop.messages, "Close").await;
     let cancelled = asking.await.unwrap();
@@ -1591,6 +1600,89 @@ async fn an_app_adds_actions_to_those_it_installs() {
         .invoke("1", NOTES, "tidy", "", InvokeOptions::default())
         .await
         .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_that_does_not_answer_delays_one_search_only() {
+    let session = Session::start(false);
+    session.set_allowed("allow");
+    let app = session.connect().await;
+    app.request_name(NOTES).await.unwrap();
+    let client = session.client().await;
+    let count = async || {
+        let found = client.search("", SearchOptions::default()).await;
+        found.unwrap().len()
+    };
+    // Both wait for the same answer.
+    let start = Instant::now();
+    assert_eq!(tokio::join!(count(), count()), (0, 0));
+    let first = start.elapsed();
+    assert!(first < Duration::from_secs(9), "{first:?}");
+    let start = Instant::now();
+    assert_eq!(count().await, 0);
+    let second = start.elapsed();
+    assert!(second < first / 4, "{second:?} after {first:?}");
+
+    // The next process to take the name is asked at once.
+    app.release_name(NOTES).await.unwrap();
+    client.describe(NOTES, "search-notes").await.unwrap();
+    assert_eq!(count().await, 6);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_search_forgives_accents_spaces_and_typos() {
+    let session = Session::start_in("es_MX.UTF-8", true, &["--terminal"]);
+    let data = session.dir.path().join("data");
+    fs::write(
+        data.join("applications/org.example.notinplus.desktop"),
+        "[Desktop Entry]\nName=NotIn Plus\nImplements=io.github.app_actions.Provider1;\n",
+    )
+    .unwrap();
+    let manifest = json!({"version": 0, "actions": [{"id": "record", "title": "Record",
+        "title[es]": "Iniciar grabación", "description": "Records.", "effect": "change"}]});
+    fs::write(
+        data.join("app-actions/org.example.notinplus.json"),
+        manifest.to_string(),
+    )
+    .unwrap();
+    session.set_allowed("allow");
+    let client = session.client().await;
+    let only_shown = || SearchOptions {
+        not_allowed: Some(true),
+        ..SearchOptions::default()
+    };
+    for query in [
+        "notinplus",
+        "org.example.notinplus",
+        "grabacion",
+        "notimplus",
+        "grabacoin",
+    ] {
+        let found = client.search(query, only_shown()).await.unwrap();
+        assert_eq!(found.len(), 1, "{query}");
+        assert_eq!(found[0].action, "record", "{query}");
+        // An app that is off never shows, whatever is typed.
+        let found = client.search(query, SearchOptions::default()).await;
+        assert!(found.unwrap().is_empty(), "{query}");
+    }
+    // A word that is right somewhere is not a typo of another one.
+    let found = client.search("nota", only_shown()).await.unwrap();
+    assert!(found.iter().all(|found| found.app == NOTES), "{found:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_with_too_long_a_name_is_refused() {
+    let session = Session::start(true);
+    let client = session.client().await;
+    let options = InvokeOptions {
+        client_name: Some("n".repeat(LONGEST_CLIENT_NAME + 1)),
+        ..InvokeOptions::default()
+    };
+    let refused = client.invoke("1", NOTES, "check-notes", "", options).await;
+    assert!(
+        matches!(refused, Err(Error::InvalidArguments(_))),
+        "{refused:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

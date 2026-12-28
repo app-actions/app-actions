@@ -3,6 +3,8 @@
 pub mod files;
 pub mod locale;
 pub mod manifest;
+#[cfg(feature = "programs")]
+pub mod search;
 
 use std::io;
 
@@ -22,6 +24,9 @@ pub const MOST_FILES: usize = 16;
 
 /// Offers of one request for access: more would not fit in a question.
 pub const MOST_OFFERS: usize = 16;
+
+/// Bytes of the name a client gives itself.
+pub const LONGEST_CLIENT_NAME: usize = 128;
 
 /// Name, media type and descriptor open for reading.
 pub type PassedFile = (String, String, OwnedFd);

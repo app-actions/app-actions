@@ -67,7 +67,8 @@ plugins or its state. Its file lists the first and has `"dynamic": true`. Once t
 person has allowed the app, the broker also calls `GetManifest` and adds the actions
 whose `id` the file does not have; when both have it, the file wins. The rules above
 apply to the actions added. When the app does not answer in a reasonable time, the
-broker SHOULD go on with those of the file. A search that finds nothing to run in such
+broker SHOULD go on with those of the file, and SHOULD NOT make each search after that
+wait for it again. A search that finds nothing to run in such
 an app may start it, so an app SHOULD set `dynamic` only when it needs it.
 
 | Field | Required | Meaning |
@@ -119,7 +120,9 @@ unknown `effect` as `destroy` and MUST ignore unknown fields.
   `Invoke` has no answer, the broker SHOULD repeat a `Cancel` that got
   `Error.NotFound`, with growing pauses and a limit of attempts.
 - Unknown `options` MUST be ignored. v0 defines:
-  - `client-name` (`s`): the name to show for the client, which is not verified;
+  - `client-name` (`s`): the name to show for the client, which is not verified. It
+    has at most 128 bytes, and the broker MUST refuse a longer one with
+    `Error.InvalidArguments`;
   - `client-id` (`s`): tells one client from another, so that the app can keep things
     apart for each. Only the broker sets it: it MUST drop the one a client sends. It is
     opaque, at most 512 bytes, and SHOULD stay the same after an update of the client;
@@ -281,7 +284,12 @@ A broker SHOULD install a D-Bus service file, so that the first client starts it
   may take as long as the person does. [Section 6](#6-permissions) has the rules.
 - Each action also has `allowed` (`b`), whether its app is allowed.
 - `Search` MUST return the most relevant actions first; how it ranks them is up
-  to the broker.
+  to the broker. People and programs do not know how a name is written, so a query SHOULD
+  also match:
+  - without its accents, in any case, and with or without the spaces of the app's name;
+  - the app ID and the action ID;
+  - with a typo, in a word that matches no action as it is. An app that is not allowed MUST
+    NOT change what the client gets by this, nor be offered to the person for it.
 - `app-name` and `title` are in the person's language: the broker picks the
   translation for the locale of the session as
   [desktop entries](https://specifications.freedesktop.org/desktop-entry-spec/latest/localized-keys.html)

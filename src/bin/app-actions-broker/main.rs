@@ -98,6 +98,7 @@ async fn serve(registry: Registry, terminal_only: bool) -> Result<(), Box<dyn Er
         running: Arc::clone(&running),
         consent: Consent::new(connection.clone(), terminal_only)?,
         offering: tokio::sync::Mutex::default(),
+        asking_access: tokio::sync::Mutex::default(),
         granting: tokio::sync::Mutex::default(),
     };
     connection.object_server().at(BROKER_PATH, broker).await?;
@@ -119,11 +120,13 @@ async fn serve(registry: Registry, terminal_only: bool) -> Result<(), Box<dyn Er
         () = follow_manifests(manifests, &registry, &emitter) => {}
         () = follow_installations(folders, installed, &registry, &emitter) => {}
         () = departures.for_each(async |change| {
-            if let Ok(change) = change.args()
-                && change.new_owner().is_none()
-                && let BusName::Unique(client) = change.name()
-            {
-                running.cancel_all_of(client.as_str());
+            let Ok(change) = change.args() else {
+                return;
+            };
+            match (change.name(), change.new_owner().is_some()) {
+                (BusName::Unique(client), false) => running.cancel_all_of(client.as_str()),
+                (BusName::WellKnown(app), true) => registry.expect_answer(app.as_str()),
+                _ => {}
             }
         }) => {}
     }
