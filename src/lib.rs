@@ -148,7 +148,19 @@ pub trait Broker1 {
         options: InvokeOptions,
     ) -> Result<Outcome, Error>;
     fn cancel(&self, invocation: &str) -> Result<(), Error>;
-    /// For the app that runs `invocation`, as the two below.
+    #[zbus(signal)]
+    fn progress(&self, invocation: String, fraction: f64, message: String) -> zbus::Result<()>;
+    #[zbus(signal)]
+    fn actions_changed(&self) -> zbus::Result<()>;
+}
+
+/// For an app, about the invocation it is running. A broker may not serve it.
+#[zbus::proxy(
+    interface = "io.github.app_actions.Access1",
+    default_service = "io.github.app_actions.Broker",
+    default_path = "/io/github/app_actions/Broker"
+)]
+pub trait Access1 {
     fn request_access(
         &self,
         invocation: &str,
@@ -157,10 +169,6 @@ pub trait Broker1 {
     ) -> Result<Vec<String>, Error>;
     fn list_access(&self, invocation: &str) -> Result<Vec<Grant>, Error>;
     fn add_access(&self, invocation: &str, created: &[Grant]) -> Result<(), Error>;
-    #[zbus(signal)]
-    fn progress(&self, invocation: String, fraction: f64, message: String) -> zbus::Result<()>;
-    #[zbus(signal)]
-    fn actions_changed(&self) -> zbus::Result<()>;
 }
 
 /// The object path a provider serves, made from its app ID as for `DBusActivatable`.

@@ -2,12 +2,16 @@
 //! answers; the broker only asks and remembers.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use app_actions::{Error, Grant, MOST_OFFERS, Offer};
-use zbus::Connection;
+use app_actions::{AccessOptions, Error, Grant, MOST_OFFERS, Offer};
+use tokio::sync::Mutex;
+use zbus::message::Header;
+use zbus::{Connection, interface};
 
-use crate::consent::shown;
+use crate::consent::{About, Answer, Consent, Question, shown};
 use crate::permissions::GrantStore;
+use crate::running::{Asking, Ongoing, Running};
 
 /// Enough for a path or two identifiers, and little enough to keep many.
 const LONGEST_RESOURCE: usize = 256;
@@ -89,7 +93,7 @@ pub(crate) fn offered(offers: Vec<Offer>) -> Result<Vec<Offered>, Error> {
 /// # Errors
 ///
 /// When the grants do not follow the specification.
-pub(crate) fn created(created: Vec<Grant>) -> Result<Vec<(String, Access)>, Error> {
+pub(crate) fn granted_by_app(created: Vec<Grant>) -> Result<Vec<(String, Access)>, Error> {
     if created.len() > MOST_OFFERS {
         return Err(Error::InvalidArguments(format!(
             "at most {MOST_OFFERS} resources fit in a call"
@@ -169,6 +173,156 @@ impl Grants {
             .iter()
             .map(|(resource, access)| (resource.clone(), access.as_str().to_owned()))
             .collect()
+    }
+}
+
+/// `io.github.app_actions.Access1`, for the apps that run an invocation.
+#[derive(Debug)]
+pub(crate) struct AccessBroker {
+    running: Arc<Running>,
+    consent: Arc<Consent>,
+    /// One request at a time asks the person.
+    asking: Mutex<()>,
+    /// One change at a time to what the clients may use of the apps. Never held during a
+    /// question.
+    granting: Mutex<()>,
+}
+
+impl AccessBroker {
+    pub(crate) fn new(running: Arc<Running>, consent: Arc<Consent>) -> Self {
+        Self {
+            running,
+            consent,
+            asking: Mutex::default(),
+            granting: Mutex::default(),
+        }
+    }
+}
+
+#[interface(name = "io.github.app_actions.Access1")]
+impl AccessBroker {
+    #[zbus(out_args("granted"))]
+    async fn request_access(
+        &self,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+        invocation: &str,
+        offers: Vec<Offer>,
+        options: AccessOptions,
+    ) -> Result<Vec<String>, Error> {
+        let mut ongoing = self.ongoing(&header, invocation)?;
+        let offers = offered(offers)?;
+        let asking = Arc::clone(&ongoing.asking);
+        tokio::select! {
+            granted = self.grant(connection, &asking, &offers, options.multiple == Some(true)) => {
+                granted
+            }
+            () = ongoing.over() => Err(Error::Cancelled("the invocation ended".to_owned())),
+        }
+    }
+
+    #[zbus(out_args("granted"))]
+    async fn list_access(
+        &self,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+        invocation: &str,
+    ) -> Result<Vec<Grant>, Error> {
+        let asking = self.ongoing(&header, invocation)?.asking;
+        let grants = Grants::read(connection, &asking.app.id, &asking.client_id).await?;
+        Ok(grants.list())
+    }
+
+    async fn add_access(
+        &self,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+        invocation: &str,
+        created: Vec<Grant>,
+    ) -> Result<(), Error> {
+        let asking = self.ongoing(&header, invocation)?.asking;
+        let created = granted_by_app(created)?;
+        let _turn = self.granting.lock().await;
+        let mut grants = Grants::read(connection, &asking.app.id, &asking.client_id).await?;
+        grants.add(created);
+        grants.save().await
+    }
+}
+
+impl AccessBroker {
+    fn ongoing(&self, header: &Header<'_>, invocation: &str) -> Result<Ongoing, Error> {
+        header
+            .sender()
+            .and_then(|sender| self.running.ongoing(sender.as_str(), invocation))
+            .ok_or_else(|| Error::NotFound(format!("this app is not running “{invocation}”")))
+    }
+
+    /// The resources of `offers` the client may use, after asking the person if needed.
+    async fn grant(
+        &self,
+        connection: &Connection,
+        asking: &Asking,
+        offers: &[Offered],
+        multiple: bool,
+    ) -> Result<Vec<String>, Error> {
+        let read = || Grants::read(connection, &asking.app.id, &asking.client_id);
+        let enough = |grants: &Grants| {
+            let mut held = offers.iter().map(|offer| grants.cover(offer));
+            if multiple {
+                held.all(|held| held)
+            } else {
+                held.any(|held| held)
+            }
+        };
+        let resources = |offers: &[&Offered]| -> Vec<String> {
+            offers.iter().map(|offer| offer.resource.clone()).collect()
+        };
+        let mut grants = read().await?;
+        let mut turn = None;
+        if !enough(&grants) {
+            // One at a time, so that two calls that need the same ask once.
+            turn = Some(self.asking.lock().await);
+            grants = read().await?;
+        }
+        let (held, missing): (Vec<&Offered>, Vec<&Offered>) =
+            offers.iter().partition(|offer| grants.cover(offer));
+        if turn.is_none() || enough(&grants) {
+            return Ok(resources(&held));
+        }
+        let question = Question {
+            client: &asking.client_name,
+            process: &asking.process,
+            app_id: &asking.app.id,
+            app: &asking.app.name,
+            about: About::Access {
+                offers: &missing,
+                multiple,
+            },
+        };
+        let reply = self.consent.ask(&question, grants.can_be_saved()).await;
+        let chosen: Vec<&Offered> = match reply.answer {
+            Answer::No | Answer::Unanswered => Vec::new(),
+            Answer::Once | Answer::Always => reply
+                .chosen
+                .iter()
+                .filter_map(|index| missing.get(*index).copied())
+                .collect(),
+        };
+        if reply.answer == Answer::Always && !chosen.is_empty() {
+            let saved = async {
+                let _change = self.granting.lock().await;
+                // The app may have added some during the question.
+                let mut grants = read().await?;
+                grants.add(chosen.iter().map(|offer| offer.grant()));
+                grants.save().await
+            };
+            if let Err(error) = saved.await {
+                eprintln!("the answer was not remembered: {error}");
+            }
+        }
+        let mut granted = resources(&held);
+        granted.extend(resources(&chosen));
+        Ok(granted)
     }
 }
 

@@ -24,6 +24,7 @@ use zbus::names::BusName;
 use zbus::object_server::SignalEmitter;
 use zbus::{Connection, MatchRule, MessageStream};
 
+use access::AccessBroker;
 use broker::Broker;
 use consent::Consent;
 use folders::Watches;
@@ -93,15 +94,16 @@ async fn serve(registry: Registry, terminal_only: bool) -> Result<(), Box<dyn Er
         .serve_at("/", zbus::fdo::ObjectManager)
         .build()
         .await?;
+    let consent = Arc::new(Consent::new(connection.clone(), terminal_only)?);
     let broker = Broker {
         registry: Arc::clone(&registry),
         running: Arc::clone(&running),
-        consent: Consent::new(connection.clone(), terminal_only)?,
+        consent: Arc::clone(&consent),
         offering: tokio::sync::Mutex::default(),
-        asking_access: tokio::sync::Mutex::default(),
-        granting: tokio::sync::Mutex::default(),
     };
+    let access = AccessBroker::new(Arc::clone(&running), consent);
     connection.object_server().at(BROKER_PATH, broker).await?;
+    connection.object_server().at(BROKER_PATH, access).await?;
     let progress = provider_signals(&connection, "Progress").await?;
     let manifests = provider_signals(&connection, "ManifestChanged").await?;
     let bus = DBusProxy::new(&connection).await?;

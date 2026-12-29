@@ -11,7 +11,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime};
 
 use app_actions::{
-    AccessOptions, BROKER_NAME, BROKER_PATH, Broker1Proxy, Error, InvokeOptions,
+    Access1Proxy, AccessOptions, BROKER_NAME, BROKER_PATH, Broker1Proxy, Error, InvokeOptions,
     LONGEST_CLIENT_NAME, MOST_FILES, Outcome, PROVIDER_INTERFACE, PassedFile, Provider1Proxy,
     SearchOptions, provider_path,
 };
@@ -717,6 +717,12 @@ async fn the_published_interfaces_are_the_ones_served() {
             BROKER_PATH,
             "io.github.app_actions.Broker1",
             include_str!("../interfaces/io.github.app_actions.Broker1.xml"),
+        ),
+        (
+            BROKER_NAME,
+            BROKER_PATH,
+            "io.github.app_actions.Access1",
+            include_str!("../interfaces/io.github.app_actions.Access1.xml"),
         ),
         (
             NOTES,
@@ -1535,8 +1541,11 @@ async fn only_the_app_that_runs_an_invocation_asks_for_access_in_it() {
     let client_id = options.client_id.unwrap();
     assert!(client_id.contains("session-"), "{client_id}");
 
-    let broker = Broker1Proxy::new(&app).await.unwrap();
-    let nothing = client.list_access(&id).await;
+    let broker = Access1Proxy::new(&app).await.unwrap();
+    let elsewhere = Access1Proxy::new(client.inner().connection())
+        .await
+        .unwrap();
+    let nothing = elsewhere.list_access(&id).await;
     assert!(matches!(nothing, Err(Error::NotFound(_))), "{nothing:?}");
     let wrong = broker.request_access(&id, &[], AccessOptions::default());
     let wrong = wrong.await;

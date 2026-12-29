@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use app_actions::{
-    AccessOptions, Broker1Proxy, Error, InvokeOptions, Outcome, parse_arguments, provider_path,
+    Access1Proxy, AccessOptions, Error, InvokeOptions, Outcome, parse_arguments, provider_path,
     require_broker,
 };
 use futures_util::StreamExt;
@@ -137,7 +137,7 @@ impl Notes {
             (format!("note/{id}"), read.clone(), note.clone()),
             ("notes".to_owned(), read, "Every note".to_owned()),
         ];
-        let granted = Broker1Proxy::new(connection)
+        let granted = Access1Proxy::new(connection)
             .await?
             .request_access(invocation, &offers, AccessOptions::default())
             .await?;

@@ -12,6 +12,22 @@ The words MUST, SHOULD and MAY are used as in
 
 All of them use the session bus.
 
+This document is all that an app or a client needs at first, and
+[Your first app](docs/first-app.md) is a complete one. The rest is in parts:
+
+| Part | What it adds | App | Broker | Client |
+|---|---|---|---|---|
+| This document | Declaring, finding and running actions, with permission | MUST | MUST | MUST |
+| [More actions than the file lists](#more-actions-than-the-file-lists) | Actions of plugins or of the app's state | MAY | SHOULD | |
+| [Files](spec/files.md) | Files that an action receives or returns | MAY | MUST | MAY |
+| [Access to part of an app](spec/access.md) | The person chooses what a client may use of what the app holds | MAY | MAY | |
+| [Richer searches](spec/search.md) | Launchers, bridges to language models and names written in another way | | MAY | MAY |
+
+Nobody has to find out which parts the others implement. A key or option that one does not
+know MUST be ignored, unless this specification says otherwise, and each part says what
+happens without it. What is missing MUST NOT give more permission nor lose something without
+a word.
+
 ## 2. Registration
 
 A provider is registered by its desktop entry, which MUST list the interface in
@@ -68,20 +84,11 @@ otherwise. Asking each new process once is enough. Two kinds of provider need th
 - Flatpak apps, since Flatpak exports a fixed list of folders and this is not
   one of them.
 
-An app may have both: actions that are always there, and others that come from its
-plugins or its state. Its file lists the first and has `"dynamic": true`. Once the
-person has allowed the app, the broker also calls `GetManifest` and adds the actions
-whose `id` the file does not have; when both have it, the file wins. The rules above
-apply to the actions added. When the app does not answer in a reasonable time, the
-broker SHOULD go on with those of the file, and SHOULD NOT make each search after that
-wait for it again. A search that finds nothing to run in such
-an app may start it, so an app SHOULD set `dynamic` only when it needs it.
-
 | Field | Required | Meaning |
 |---|---|---|
 | `version` | yes | `0` |
 | `actions` | yes | An array of actions |
-| `dynamic` | no | In a file: `true` when the app has more actions than the file lists. Default: `false` |
+| `dynamic` | no | In a file: `true` when the app has [more actions](#more-actions-than-the-file-lists) than the file lists. Default: `false` |
 
 Each action:
 
@@ -97,6 +104,19 @@ Each action:
 `read` changes nothing. `change` can be undone or only adds. `destroy` may lose
 data or cannot be undone, such as sending a message. The broker MUST treat an
 unknown `effect` as `destroy` and MUST ignore unknown fields.
+
+### More actions than the file lists
+
+This section is optional. Without it, only the actions of the file exist.
+
+An app may have both: actions that are always there, and others that come from its
+plugins or its state. Its file lists the first and has `"dynamic": true`. Once the
+person has allowed the app, the broker also calls `GetManifest` and adds the actions
+whose `id` the file does not have; when both have it, the file wins. The rules for an
+app with no file apply to the actions added. When the app does not answer in a reasonable
+time, the broker SHOULD go on with those of the file, and SHOULD NOT make each search after
+that wait for it again. A search that finds nothing to run in such an app may start it, so
+an app SHOULD set `dynamic` only when it needs it.
 
 ## 4. Provider interface
 
@@ -137,37 +157,7 @@ unknown `effect` as `destroy` and MUST ignore unknown fields.
     which the app can bring its window to the front. A client that has one, such
     as a launcher, SHOULD send it and the broker MUST pass it on. An action that
     opens no window ignores it;
-  - `files` (`a(ssh)`): the files the action receives, as below.
-
-### Files an action receives
-
-An argument that takes files is a top-level property of `input`, in one of two forms:
-
-```json
-"cover":  {"type": "string", "format": "file"}
-"photos": {"type": "array", "items": {"type": "string", "format": "file"}}
-```
-
-The value of the first is the name of one entry of `files`, and that of the second is a
-list of such names, in the order the app gets them; `minItems` and `maxItems` limit it.
-An entry of `files` is a name, a media type and a read-only file descriptor. Names are
-unique in a call. `"format": "file"` anywhere else in `input` has no meaning.
-
-- A client MUST NOT pass a path in place of a file, and a provider MUST NOT open
-  a path found in such an argument.
-- The broker MUST refuse with `Error.InvalidArguments` a name with no entry, an entry
-  no argument names, and a descriptor that is open for writing or is not a regular
-  file open for reading.
-- A call carries at most 16 files, whatever the number of arguments, and so does a
-  result. The reference bus disconnects, with no error, who sends a message with
-  [more descriptors](https://dbus.freedesktop.org/doc/dbus-daemon.1.html). A client
-  MUST check it before the call, and the broker MUST refuse more than 16.
-- A descriptor may have been read before. A provider SHOULD read it from the start,
-  whatever its position.
-- A folder is not a file, and v0 has no way to pass one.
-- A bridge that takes paths, as one for MCP does, MUST open them with no more
-  access than its client has. When the client is in a sandbox and the bridge is
-  not, the bridge MUST accept only folders the person has chosen.
+  - `files` (`a(ssh)`): the files the action receives, as in [Files](spec/files.md).
 
 ### Result
 
@@ -175,76 +165,15 @@ unique in a call. `"format": "file"` anywhere else in `input` has no meaning.
 |---|---|---|
 | `text` | `s` | The result in words |
 | `data` | `s` | The result as a JSON object |
-| `files` | `a(ssh)` | Name, media type and read-only file descriptor |
+| `files` | `a(ssh)` | The [files](spec/files.md) the action returns |
 
-All keys are optional. Large content SHOULD go in `files`, not in `text`.
+All keys are optional. A client that cannot save or show a file MUST say so, and that the
+action ended.
 
 An action whose result may be long, such as a list or a search, SHOULD return all of it
 or take arguments to get it in parts. A result that leaves something out for its length
 MUST say so, and SHOULD say how to get the rest. The broker MUST NOT shorten a result, and
 a client that does MUST say so.
-
-### Files an action returns
-
-A provider passes a descriptor, not a path, so that it also works from a sandbox and
-gives access to that file only. One that creates the file to return it has to open
-it again for reading, since the descriptor it wrote with is refused. It may delete
-the file as soon as it has that descriptor.
-
-- The broker MUST answer `Error.Failed`, and pass on no part of the result, when a
-  descriptor is open for writing or is not a regular file open for reading: a pipe
-  could keep the client waiting for ever. The message SHOULD say that the action
-  ended, since what it changed stays changed.
-- An app with more than 16 files to return SHOULD return the first ones, say in
-  `text` how many it left out and take an argument to get them.
-- The name is a suggestion of the app, and may repeat. A client that saves the file
-  MUST NOT use it as a path, MUST NOT replace a file that exists or follow a link in
-  its place, and SHOULD drop what hides the file or misleads the person, such as a
-  leading dot or characters that change the direction of the text.
-- A client that saves a file MUST NOT make it executable, MUST limit how much it
-  copies, SHOULD read from the start whatever the position of the descriptor, and
-  MUST tell the person or the program it serves where the file is.
-- A client MUST NOT open a returned file by itself. It MAY offer to.
-- A client that cannot save or show a file MUST say so, and that the action ended.
-- A bridge to a language model SHOULD save files where its client can read them, apart
-  from the person's own, and remove them after some time.
-
-### Access to part of an app
-
-Allowing an app lets a client run its actions, but the person may want it to use only
-some of what the app holds: one note and not the diary. The app knows what it holds and
-enforces the limit; the broker asks and remembers, so that the question looks the same in
-every app and is not drawn by the app.
-
-While it runs an invocation, the provider MAY call three methods of
-[the broker](#5-broker-interface) with the `invocation` it was given:
-
-- `RequestAccess` asks the person. Each offer is a resource, an access and a title:
-  - the resource is a name the app chooses, from 1 to 256 bytes, unique in the call. It is
-    opaque to the broker, never shown, and SHOULD last as long as what it names;
-  - the access is `read` or `change`, and `change` includes `read`;
-  - the title is what the person sees, in their language.
-
-  By default the person chooses one offer. The app SHOULD offer the least that is enough
-  first, and may add wider ones after it, such as the folder of the note. With the option
-  `multiple` (`b`) the person may choose several, as when the client searches and the
-  person picks what it may see. The answer has the resources granted, and is empty when
-  the person refuses. An offer the client already has is granted with no question, and
-  without `multiple` one is enough to answer.
-- `ListAccess` returns what the client was given and the broker remembers, without a
-  question. An answer that was only for one invocation is not in it.
-- `AddAccess` tells the broker that the client may use what this invocation created. It
-  asks nothing, so an app MUST NOT use it for what was there before.
-
-The app:
-
-- MUST answer `Error.Denied` when nothing was granted, or leave out of a result what was
-  not. It MUST NOT tell the client the title, the number or the existence of what it left
-  out, though it MAY say that there may be more;
-- MUST check each resource it is about to use and not only the one it asked about, such as
-  a note that another one quotes;
-- MUST ask in its own window, or refuse, when the broker answers `UnknownMethod`: it is
-  older than these methods.
 
 ### Errors
 
@@ -263,9 +192,6 @@ A broker SHOULD install a D-Bus service file, so that the first client starts it
 | `Describe` | `(s app, s action) → (a{sv} description)` |
 | `Invoke` | `(s invocation, s app, s action, s arguments, a{sv} options) → (a{sv} result)` |
 | `Cancel` | `(s invocation)` |
-| `RequestAccess` | `(s invocation, a(sss) offers, a{sv} options) → (as granted)` |
-| `ListAccess` | `(s invocation) → (a(ss) granted)` |
-| `AddAccess` | `(s invocation, a(ss) created)` |
 | `Progress` | signal `(s invocation, d fraction, s message)` |
 | `ActionsChanged` | signal `()` |
 
@@ -276,35 +202,15 @@ A broker SHOULD install a D-Bus service file, so that the first client starts it
   for allowed apps only, and `icon` (`s`) when the desktop entry has an `Icon`,
   with the same value. An empty query matches everything. The option `limit`
   (`u`) caps the answer. Without it the broker MUST return every action that matches.
-- Two more options, both `b` and false by default, let a client show actions with
-  a single call:
-  - `details` adds what `Describe` gives: `description`, `input` and `output`;
-  - `not-allowed` adds the actions of apps the person has not allowed yet, for a
-    client where the person chooses, such as a launcher. The broker MUST take them
-    only from installed manifests, without starting the app. A bridge to a
-    language model MUST NOT set it.
-- With the option `ask` (`b`, false by default) the broker MAY ask the person, before it
-  answers, to allow an app that is off and whose actions fit the query. It is for a
-  client that must not see such apps, as a bridge to a language model, and has no effect
-  with `not-allowed`. `client-name` (`s`) is the name to show in the question. The answer
-  may take as long as the person does. [Section 6](#6-permissions) has the rules.
+  [Richer searches](spec/search.md) has more options.
 - Each action also has `allowed` (`b`), whether its app is allowed.
 - `Search` MUST return the most relevant actions first; how it ranks them is up
-  to the broker. People and programs do not know how a name is written, so a query SHOULD
-  also match:
-  - without its accents, in any case, and with or without the spaces of the app's name;
-  - the app ID and the action ID;
-  - with a typo, in a word that matches no action as it is. An app that is not allowed MUST
-    NOT change what the client gets by this, nor be offered to the person for it.
+  to the broker.
 - `app-name` and `title` are in the person's language: the broker picks the
   translation for the locale of the session as
   [desktop entries](https://specifications.freedesktop.org/desktop-entry-spec/latest/localized-keys.html)
-  do. The question of section 6 uses the same title. A query SHOULD also match the
-  untranslated title.
-- A client that shows only some of the actions SHOULD say that there are more. A bridge to
-  a language model SHOULD give them in pages, and MUST tell the model how many there are
-  and let it get the rest. It can search without `limit` and divide the answer, which is
-  small without `details`.
+  do. The questions of section 6 use the same title.
+- A client that shows only some of the actions SHOULD say that there are more.
 - `Describe` adds `description`, `input` and `output`, the last two as JSON.
 - The client chooses `invocation`, unique among its own running ones. The broker
   MUST use an ID of its own towards the provider.
@@ -312,13 +218,6 @@ A broker SHOULD install a D-Bus service file, so that the first client starts it
   only that client can cancel it. `Cancel` of any other invocation MUST answer
   `Error.NotFound`.
 - When a client leaves the bus, the broker MUST cancel its invocations.
-- `RequestAccess`, `ListAccess` and `AddAccess` are for the app that runs the
-  invocation, with the ID the broker gave it. The broker MUST answer `Error.NotFound`
-  to anybody else and once the invocation has ended. It MUST answer
-  `Error.InvalidArguments` to a call that does not follow [section 4](#4-provider-interface),
-  and to one with more than 16 offers or, in `AddAccess`, more than 16 resources.
-- A cancelled or ended invocation MUST close its question, and `RequestAccess` then
-  answers `Error.Cancelled`.
 
 Search and description are separate so that a client with little room, such as a
 language model, does not have to load every schema of every app.
@@ -328,15 +227,6 @@ language model, does not have to load every schema of every app.
 - An app MUST be off until the person allows it. When a client invokes an action
   of an app that is off, the broker MAY ask whether to allow the app, showing the
   client and the app, and MUST refuse with `Error.Denied` otherwise.
-- When a search asks to allow an app (`ask`), the broker:
-  - MUST choose the app only from installed manifests, without starting it, and only
-    when it fits the query better than every allowed app;
-  - MUST ask about one app at most in each search, and none when the query is empty;
-  - MUST show the client, the app, the action that fits and the query;
-  - MUST NOT ask about an app the person has refused or turned off, until the person
-    allows it in another way. A question that nobody answered is not a refusal;
-  - MUST answer as if the app were not installed when it is not allowed, and MUST NOT
-    tell the client that it asked.
 - The broker MUST ask before a `destroy` action, showing the client, the app, the
   action's title and its arguments. A question MAY shorten what is too long to fit,
   if it says so.
@@ -349,7 +239,6 @@ language model, does not have to load every schema of every app.
   |---|---|---|
   | `offer` | App ID | `yes`: allowed. `no`: refused or turned off |
   | `<app-id>/<action-id>` | The client: its `client-id` | `yes`: not asked again |
-  | `<app-id>/:access` | The client: its `client-id` | One `read:<resource>` or `change:<resource>` for each it was given |
 
   The broker MUST follow a change by another program from the next call on.
 - A system MAY allow apps from the start, with one app ID in each line of
@@ -357,15 +246,7 @@ language model, does not have to load every schema of every app.
   MUST win over it.
 - The person MAY choose not to be asked again. That answer MUST count only for the
   same action from the same client, and the person MUST be able to take it back.
-- The broker MUST also ask before it hands a file to an app, whatever the
-  `effect`, and show the file's path as the system reports it for the descriptor,
-  not only the name the client gave. It MUST show every file, however many. This answer
-  MUST NOT be remembered.
-- The question of `RequestAccess` MUST show the client, the app and the access of every
-  offer, and MUST NOT choose any from the start when several may be chosen. It counts for
-  this invocation, unless the person chooses not to be asked again: then it counts for
-  the same client and app until the person takes it back. Turning the app off MUST forget
-  it.
+- The broker MUST also ask before it hands a [file](spec/files.md#3-permission) to an app.
 - A question that is closed or cannot be shown counts as a refusal.
 - How the broker asks is up to it. On a desktop with portals it can use the dialog
   of `org.freedesktop.impl.portal.Access`. Text that comes from the client or the
@@ -390,30 +271,16 @@ language model, does not have to load every schema of every app.
 - **Search ranking can be gamed.** An app may fill its description with keywords
   to receive data meant for another. The broker SHOULD weigh titles over
   descriptions.
-- **A search that asks can hint at an app.** The client may guess from the delay that the
-  person was asked, but not about which app.
-- **A descriptor fixes which file is passed, not its content**, which may change
-  after the person allows it.
-- **Open for reading does not mean protected from writing.** On Linux a process can
-  open a descriptor again through `/proc/self/fd`, for writing too when the
-  permissions of the file let its user do so. This works from inside a Flatpak
-  sandbox. To allow a file is to trust the app with it. A client or a broker that
-  wants more can pass a copy, such as a sealed `memfd`.
-- **A returned file is as trustworthy as its app.** Its name, media type and content
-  are what the app says. The broker does not look inside.
 - **Client names are not verified.** The broker SHOULD also show what it can learn
   from the bus about the calling process. `client-id` SHOULD come from that too, but it is
   no proof of identity: another program of the same user can start that one, or copy its
   name.
-- **Access is as good as the app that enforces it.** The broker remembers what the person
-  gave and does not see what the app does with it. The titles of the offers are also a
-  claim by the app.
-- **A question gives something away.** The client may guess from the delay that something
-  matched. An app that wants to hide even that can answer the same after a refusal and
-  when nothing matched.
 - **Prompt injection.** Titles, descriptions and results may hold text written to
   steer a language model. A bridge to one MUST mark them as coming from the app
   and MUST NOT present them as instructions.
+
+[Files](spec/files.md#4-security) and [access](spec/access.md#4-security) have more to
+consider.
 
 ## 8. Not in v0
 

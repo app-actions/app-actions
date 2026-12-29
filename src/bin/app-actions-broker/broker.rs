@@ -11,9 +11,8 @@ use app_actions::locale::Locale;
 use app_actions::manifest::{Action, Effect};
 use app_actions::search::{Fit, Names, Word, folded};
 use app_actions::{
-    AccessOptions, Description, Error, Grant, InvokeOptions, LONGEST_CLIENT_NAME, MOST_FILES,
-    Match, Offer, Outcome, PassedFile, Provider1Proxy, SearchOptions, parse_arguments,
-    process_outside_sandbox,
+    Description, Error, InvokeOptions, LONGEST_CLIENT_NAME, MOST_FILES, Match, Outcome, PassedFile,
+    Provider1Proxy, SearchOptions, parse_arguments, process_outside_sandbox,
 };
 use futures_util::StreamExt;
 use rustix::fs::{FileType, OFlags};
@@ -26,11 +25,10 @@ use zbus::names::BusName;
 use zbus::object_server::SignalEmitter;
 use zbus::{Connection, interface};
 
-use crate::access::{self, Grants, Offered};
 use crate::consent::{About, Answer, Consent, Question};
 use crate::permissions::{Choices, Memory, Remembered};
 use crate::registry::{App, Registry, Silent};
-use crate::running::{Asking, Ongoing, Running, Started};
+use crate::running::{Asking, Running, Started};
 
 /// How often a cancellation is repeated to an app that does not know the invocation yet.
 const CANCEL_ATTEMPTS: u32 = 6;
@@ -43,14 +41,9 @@ const LONGEST_PROGRAM: usize = 380;
 pub(crate) struct Broker {
     pub(crate) registry: Arc<Registry>,
     pub(crate) running: Arc<Running>,
-    pub(crate) consent: Consent,
+    pub(crate) consent: Arc<Consent>,
     /// One search at a time asks whether to allow an app.
     pub(crate) offering: Mutex<()>,
-    /// One request for access at a time asks the person.
-    pub(crate) asking_access: Mutex<()>,
-    /// One change at a time to what the clients may use of the apps. Never held during a
-    /// question.
-    pub(crate) granting: Mutex<()>,
 }
 
 struct Caller {
@@ -222,53 +215,6 @@ impl Broker {
         }
     }
 
-    #[zbus(out_args("granted"))]
-    async fn request_access(
-        &self,
-        #[zbus(connection)] connection: &Connection,
-        #[zbus(header)] header: Header<'_>,
-        invocation: &str,
-        offers: Vec<Offer>,
-        options: AccessOptions,
-    ) -> Result<Vec<String>, Error> {
-        let mut ongoing = self.ongoing(&header, invocation)?;
-        let offers = access::offered(offers)?;
-        let asking = Arc::clone(&ongoing.asking);
-        tokio::select! {
-            granted = self.grant(connection, &asking, &offers, options.multiple == Some(true)) => {
-                granted
-            }
-            () = ongoing.over() => Err(Error::Cancelled("the invocation ended".to_owned())),
-        }
-    }
-
-    #[zbus(out_args("granted"))]
-    async fn list_access(
-        &self,
-        #[zbus(connection)] connection: &Connection,
-        #[zbus(header)] header: Header<'_>,
-        invocation: &str,
-    ) -> Result<Vec<Grant>, Error> {
-        let asking = self.ongoing(&header, invocation)?.asking;
-        let grants = Grants::read(connection, &asking.app.id, &asking.client_id).await?;
-        Ok(grants.list())
-    }
-
-    async fn add_access(
-        &self,
-        #[zbus(connection)] connection: &Connection,
-        #[zbus(header)] header: Header<'_>,
-        invocation: &str,
-        created: Vec<Grant>,
-    ) -> Result<(), Error> {
-        let asking = self.ongoing(&header, invocation)?.asking;
-        let created = access::created(created)?;
-        let _turn = self.granting.lock().await;
-        let mut grants = Grants::read(connection, &asking.app.id, &asking.client_id).await?;
-        grants.add(created);
-        grants.save().await
-    }
-
     #[zbus(signal)]
     pub(crate) async fn progress(
         emitter: &SignalEmitter<'_>,
@@ -317,83 +263,6 @@ impl Broker {
             },
         );
         Ok(app.provider(connection, &owner).await?)
-    }
-}
-
-impl Broker {
-    fn ongoing(&self, header: &Header<'_>, invocation: &str) -> Result<Ongoing, Error> {
-        header
-            .sender()
-            .and_then(|sender| self.running.ongoing(sender.as_str(), invocation))
-            .ok_or_else(|| Error::NotFound(format!("this app is not running “{invocation}”")))
-    }
-
-    /// The resources of `offers` the client may use, after asking the person if needed.
-    async fn grant(
-        &self,
-        connection: &Connection,
-        asking: &Asking,
-        offers: &[Offered],
-        multiple: bool,
-    ) -> Result<Vec<String>, Error> {
-        let read = || Grants::read(connection, &asking.app.id, &asking.client_id);
-        let enough = |grants: &Grants| {
-            let mut held = offers.iter().map(|offer| grants.cover(offer));
-            if multiple {
-                held.all(|held| held)
-            } else {
-                held.any(|held| held)
-            }
-        };
-        let resources = |offers: &[&Offered]| -> Vec<String> {
-            offers.iter().map(|offer| offer.resource.clone()).collect()
-        };
-        let mut grants = read().await?;
-        let mut turn = None;
-        if !enough(&grants) {
-            // One at a time, so that two calls that need the same ask once.
-            turn = Some(self.asking_access.lock().await);
-            grants = read().await?;
-        }
-        let (held, missing): (Vec<&Offered>, Vec<&Offered>) =
-            offers.iter().partition(|offer| grants.cover(offer));
-        if turn.is_none() || enough(&grants) {
-            return Ok(resources(&held));
-        }
-        let question = Question {
-            client: &asking.client_name,
-            process: &asking.process,
-            app_id: &asking.app.id,
-            app: &asking.app.name,
-            about: About::Access {
-                offers: &missing,
-                multiple,
-            },
-        };
-        let reply = self.consent.ask(&question, grants.can_be_saved()).await;
-        let chosen: Vec<&Offered> = match reply.answer {
-            Answer::No | Answer::Unanswered => Vec::new(),
-            Answer::Once | Answer::Always => reply
-                .chosen
-                .iter()
-                .filter_map(|index| missing.get(*index).copied())
-                .collect(),
-        };
-        if reply.answer == Answer::Always && !chosen.is_empty() {
-            let saved = async {
-                let _change = self.granting.lock().await;
-                // The app may have added some during the question.
-                let mut grants = read().await?;
-                grants.add(chosen.iter().map(|offer| offer.grant()));
-                grants.save().await
-            };
-            if let Err(error) = saved.await {
-                eprintln!("the answer was not remembered: {error}");
-            }
-        }
-        let mut granted = resources(&held);
-        granted.extend(resources(&chosen));
-        Ok(granted)
     }
 }
 
