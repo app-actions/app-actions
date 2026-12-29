@@ -58,8 +58,7 @@ jobs:
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
       - run: nix build -L .#examples -o target/examples
       - run: >
-          nix shell --inputs-from . nixpkgs#xvfb-run -c
-          nix develop -c env EXAMPLES="$PWD/target/examples"
+          nix develop .#examples -c env EXAMPLES="$PWD/target/examples"
           xvfb-run -a cargo test --locked --test session -- --ignored example_in
 
   package:

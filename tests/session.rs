@@ -2109,6 +2109,56 @@ async fn example_in_gtk_and_python() {
     conforms(session, TIMER, &invalid).await;
 }
 
+/// The code of `name` in the page about the first app.
+fn first_app(name: &str) -> &'static str {
+    let page = include_str!("../docs/first-app.md");
+    let (_, after) = page.split_once(&format!("`{name}`:\n\n```")).unwrap();
+    let (_, code) = after.split_once('\n').unwrap();
+    code.split_once("```").unwrap().0
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Python with PyGObject"]
+async fn example_in_the_page_about_the_first_app() {
+    const DICE: &str = "org.example.Dice";
+    let session = Session::start(false);
+    let data = session.dir.path().join("data");
+    fs::create_dir(data.join("dbus-1")).unwrap();
+    std::os::unix::fs::symlink("../services", data.join("dbus-1/services")).unwrap();
+    let folder = session.dir.path().join("dice");
+    fs::create_dir(&folder).unwrap();
+    for name in [
+        "dice.py",
+        "org.example.Dice.json",
+        "org.example.Dice.desktop",
+        "install.sh",
+    ] {
+        fs::write(folder.join(name), first_app(name)).unwrap();
+    }
+    let installed = Session::command(session.dir.path(), &session.address, "sh")
+        .arg("install.sh")
+        .current_dir(&folder)
+        .status();
+    assert!(installed.unwrap().success());
+    assert!(session.saves_for(DICE, "allow"));
+
+    let client = session.client().await;
+    assert_eq!(look_for(&client, "roll").await, 1);
+    let options = InvokeOptions::default();
+    let rolled = client.invoke("1", DICE, "roll-dice", r#"{"sides": 2}"#, options);
+    let rolled: Value = serde_json::from_str(&rolled.await.unwrap().data.unwrap()).unwrap();
+    assert!(matches!(rolled["number"].as_u64(), Some(1 | 2)), "{rolled}");
+
+    let invalid = [
+        ("roll-dice", "[]"),
+        ("roll-dice", "{"),
+        ("roll-dice", r#"{"sides": 1}"#),
+        ("roll-dice", r#"{"sides": true}"#),
+        ("roll-dice", r#"{"faces": 6}"#),
+    ];
+    conforms(session, DICE, &invalid).await;
+}
+
 /// The width and height of a JPEG.
 fn size_of_jpeg(bytes: &[u8]) -> (u16, u16) {
     let mut at = 2;

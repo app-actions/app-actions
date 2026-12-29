@@ -130,6 +130,9 @@ argument does not appear.
 
 ## Add actions to an app
 
+[Your first app](docs/first-app.md) is one page with a complete app: four short files, and
+no library of this project.
+
 Install a manifest, a D-Bus service file and one more key in the desktop entry, and
 serve `io.github.app_actions.Provider1`. [`examples/`](examples) has all of them for
 a notes app, with its code in [`notes.rs`](examples/notes.rs).
@@ -151,8 +154,9 @@ cmake --build target/qt && cmake --install target/qt
 ```
 
 After that, `examples/try.sh` installs them in your session too, and
-`EXAMPLES="$PWD/target/examples" cargo test -- --ignored example_in` tests them. The tests
-open windows: `xvfb-run` keeps them off your screen.
+`EXAMPLES="$PWD/target/examples" cargo test -- --ignored example_in` tests them and the page
+above, inside `nix develop .#examples`. The tests open windows: `xvfb-run` keeps them off your
+screen.
 
 In Rust, the library has the types, the check of who calls and nothing of an async
 runtime when its default feature is off. The app chooses one in its own `zbus`:
@@ -163,7 +167,7 @@ zbus = "6.8"                    # its own runtime, or features = ["tokio"]
 ```
 
 An action that should reach only part of what the app holds asks for it with
-`RequestAccess` while it runs, as `read-note` does in the example: the broker shows the
+[`RequestAccess`](spec/access.md) while it runs, as `read-note` does in the example: the broker shows the
 question and remembers the answer, and the app enforces it.
 
 A bus name has one owner. If a library of the app already takes the app ID, as GApplication
@@ -182,7 +186,9 @@ starts it once to ask, after the person allows it.
 
 ## Contents
 
-- [`SPEC.md`](SPEC.md): the specification
+- [`SPEC.md`](SPEC.md): the specification, all that most apps and clients need
+- [`spec/`](spec): its other parts, for files, access to part of an app and richer searches
+- [`docs/first-app.md`](docs/first-app.md): a complete app in one page
 - [`interfaces/`](interfaces): D-Bus introspection XML
 - [`src/`](src): the reference broker, the MCP bridge and the KRunner runner
 - [`broker/`](broker): the D-Bus service file of the broker

@@ -72,6 +72,16 @@
             rustfmt
           ];
         };
+
+        # What the tests of the examples in other languages need.
+        examples = pkgs.mkShell {
+          inputsFrom = [ self.devShells.${pkgs.stdenv.hostPlatform.system}.default ];
+          packages = with pkgs; [
+            gobject-introspection
+            (python3.withPackages (python: [ python.pygobject3 ]))
+            xvfb-run
+          ];
+        };
       });
 
       nixosModules.default = import ./nix/module.nix self;
